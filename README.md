@@ -68,11 +68,15 @@ pip install -r requirements.txt
 ```
 
 #### 2. Avvia l'applicazione
+Su Windows:
 ```powershell
-python app.py
+py -3 -B -u app.py
 ```
+*(In alternativa puoi avviare direttamente `.\start-ytfetch.bat`; su Linux/macOS usa `python3 -B -u app.py`.)*
 
-*(Su Windows, se `python` punta allo stub di Microsoft Store, usa il percorso completo del tuo interprete Python 3.11.)*
+- `-3`: forza Python 3 tramite il Python Launcher di Windows (evita lo stub di Microsoft Store).
+- `-B`: disabilita la generazione di `__pycache__` e file `.pyc`.
+- `-u`: disabilita il buffering di `stdout`/`stderr` per vedere i log nel terminale in tempo reale.
 
 #### 3. Apri l'interfaccia
 Apri il browser su **`http://127.0.0.1:5000`** oppure usa l'indirizzo di rete locale stampato nel terminale all'avvio.
@@ -122,5 +126,5 @@ Apri il browser su **`http://127.0.0.1:5000`** oppure usa l'indirizzo di rete lo
 ## Test
 
 ```powershell
-python -B -m unittest discover -s tests -v
+py -3 -B -m unittest discover -s tests -v
 ```
