@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import app as ytf_app
+import auth
 import config
 import downloader
 import folder_picker
@@ -208,30 +209,32 @@ class TestFolderPickerHelpers(unittest.TestCase):
 
     def test_list_create_parent_and_breadcrumbs(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            created, err = folder_picker.create_subdirectory(tmpdir, "My Music")
+            created, err = folder_picker.create_subdirectory(tmpdir, "My Music", root_dir=tmpdir)
             self.assertIsNone(err)
             self.assertIsNotNone(created)
             self.assertTrue(os.path.isdir(created))
 
             # Hidden folder should be ignored by list_subdirectories
             os.makedirs(os.path.join(tmpdir, ".hidden"), exist_ok=True)
-            dirs, list_err = folder_picker.list_subdirectories(tmpdir)
+            dirs, list_err = folder_picker.list_subdirectories(tmpdir, root_dir=tmpdir)
             self.assertIsNone(list_err)
             self.assertEqual(dirs, ["My Music"])
 
             # Invalid name rejected
-            bad_path, bad_err = folder_picker.create_subdirectory(tmpdir, "bad:name")
+            bad_path, bad_err = folder_picker.create_subdirectory(tmpdir, "bad:name", root_dir=tmpdir)
             self.assertIsNone(bad_path)
             self.assertIsNotNone(bad_err)
 
-            # Parent and breadcrumbs
-            parent = folder_picker.get_parent_dir(created)
-            self.assertEqual(os.path.normcase(parent), os.path.normcase(os.path.normpath(tmpdir)))
+            # Parent and breadcrumbs confined to root_dir
+            parent = folder_picker.get_parent_dir(created, root_dir=tmpdir)
+            self.assertEqual(os.path.normcase(parent), os.path.normcase(os.path.realpath(tmpdir)))
+            clamped_parent = folder_picker.get_parent_dir(tmpdir, root_dir=tmpdir)
+            self.assertEqual(os.path.normcase(clamped_parent), os.path.normcase(os.path.realpath(tmpdir)))
 
-            crumbs = folder_picker.get_breadcrumbs(created)
+            crumbs = folder_picker.get_breadcrumbs(created, root_dir=tmpdir)
             self.assertTrue(len(crumbs) >= 2)
             self.assertEqual(crumbs[-1][0], "My Music")
-            self.assertEqual(os.path.normcase(crumbs[-1][1]), os.path.normcase(created))
+            self.assertEqual(os.path.normcase(crumbs[-1][1]), os.path.normcase(os.path.realpath(created)))
 
 
 class TestAppExplorerHelpers(unittest.TestCase):
@@ -244,8 +247,10 @@ class TestAppExplorerHelpers(unittest.TestCase):
 
     def test_isolated_desktop_returns_helpful_message(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            with patch.object(ytf_app.os, "name", "nt"), patch.object(
-                ytf_app, "_is_interactive_windows_desktop", return_value=False
+            with (
+                patch.dict(os.environ, {"YTFETCH_DOWNLOAD_DIR": tmpdir}),
+                patch.object(ytf_app.os, "name", "nt"),
+                patch.object(ytf_app, "_is_interactive_windows_desktop", return_value=False),
             ):
                 ok, msg = ytf_app._open_folder_in_explorer(tmpdir)
             self.assertFalse(ok)
@@ -254,13 +259,14 @@ class TestAppExplorerHelpers(unittest.TestCase):
     def test_interactive_desktop_launches_explorer(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             with (
+                patch.dict(os.environ, {"YTFETCH_DOWNLOAD_DIR": tmpdir}),
                 patch.object(ytf_app.os, "name", "nt"),
                 patch.object(ytf_app, "_is_interactive_windows_desktop", return_value=True),
                 patch.object(ytf_app.subprocess, "Popen") as mock_popen,
             ):
                 ok, msg = ytf_app._open_folder_in_explorer(tmpdir)
             self.assertTrue(ok)
-            expected = os.path.abspath(os.path.normpath(tmpdir))
+            expected = os.path.realpath(os.path.abspath(os.path.normpath(tmpdir)))
             self.assertIn(expected, msg)
             mock_popen.assert_called_once()
             self.assertEqual(mock_popen.call_args[0][0], ["explorer.exe", expected])
@@ -389,13 +395,13 @@ class TestPlayerEngine(unittest.TestCase):
                     fh.write(b"dummy")
 
             # Non-recursive should only see root mp3
-            tracks_flat, err_flat = player.scan_audio_folder(tmpdir, recursive=False)
+            tracks_flat, err_flat = player.scan_audio_folder(tmpdir, recursive=False, allowed_root=tmpdir)
             self.assertIsNone(err_flat)
             self.assertEqual(len(tracks_flat), 1)
             self.assertEqual(tracks_flat[0].title, "Beta Track")
 
             # Recursive should see both mp3 and flac, ignoring .txt
-            tracks_rec, err_rec = player.scan_audio_folder(tmpdir, recursive=True)
+            tracks_rec, err_rec = player.scan_audio_folder(tmpdir, recursive=True, allowed_root=tmpdir)
             self.assertIsNone(err_rec)
             self.assertEqual(len(tracks_rec), 2)
 
@@ -413,7 +419,7 @@ class TestPlayerEngine(unittest.TestCase):
             self.assertEqual([t.title for t in filtered_fav], ["Beta Track"])
 
             # Missing folder error
-            missing_tracks, missing_err = player.scan_audio_folder(os.path.join(tmpdir, "nope"))
+            missing_tracks, missing_err = player.scan_audio_folder(os.path.join(tmpdir, "nope"), allowed_root=tmpdir)
             self.assertEqual(missing_tracks, [])
             self.assertIsNotNone(missing_err)
 
@@ -438,6 +444,85 @@ class TestPlayerEngine(unittest.TestCase):
                 fh.write("{corrupt")
             fallback = config.load_player_state(state_path, default_dir=tmpdir)
             self.assertEqual(fallback["sort_by"], "title")
+
+
+class TestAuthAndSecurity(unittest.TestCase):
+    """Tests for authentication, localhost-only user checks, and Music root jail."""
+
+    def test_user_lifecycle_and_session_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            users_path = os.path.join(tmpdir, "users.json")
+            secret = b"test-secret-bytes-0123456789abcdef"
+
+            self.assertFalse(auth.has_any_users(users_path))
+            ok, _ = auth.create_user("LoryAdmin", "pass1234", path=users_path)
+            self.assertTrue(ok)
+            self.assertTrue(auth.has_any_users(users_path))
+
+            # Duplicate (case-insensitive) rejected
+            dup_ok, _ = auth.create_user("loryadmin", "otherpass", path=users_path)
+            self.assertFalse(dup_ok)
+
+            # Invalid username/password rejected
+            bad_u, _ = auth.create_user("x", "pass1234", path=users_path)
+            self.assertFalse(bad_u)
+            bad_p, _ = auth.create_user("ValidUser", "12", path=users_path)
+            self.assertFalse(bad_p)
+
+            # Authenticate
+            self.assertEqual(auth.authenticate_user("loryadmin", "pass1234", path=users_path), "LoryAdmin")
+            self.assertIsNone(auth.authenticate_user("LoryAdmin", "wrong", path=users_path))
+
+            # Session token sign & verify
+            tok = auth.create_session_token("LoryAdmin", secret=secret, ttl_seconds=600)
+            self.assertEqual(auth.verify_session_token(tok, users_path=users_path, secret=secret), "LoryAdmin")
+            self.assertIsNone(auth.verify_session_token(tok + "tamper", users_path=users_path, secret=secret))
+
+            # Create second user, then delete first -> token revoked immediately
+            ok2, _ = auth.create_user("GuestUser", "guest1234", path=users_path)
+            self.assertTrue(ok2)
+            del_ok, _ = auth.delete_user("LoryAdmin", path=users_path)
+            self.assertTrue(del_ok)
+            self.assertIsNone(auth.verify_session_token(tok, users_path=users_path, secret=secret))
+
+            # Cannot delete last remaining user
+            last_del, _ = auth.delete_user("GuestUser", path=users_path)
+            self.assertFalse(last_del)
+
+    def test_is_localhost_request_blocks_remote_and_spoofed_proxy_headers(self) -> None:
+        req_local = SimpleNamespace(headers={}, client=SimpleNamespace(host="127.0.0.1"))
+        self.assertTrue(auth.is_localhost_request(req_local))
+
+        req_lan = SimpleNamespace(headers={}, client=SimpleNamespace(host="192.168.1.25"))
+        self.assertFalse(auth.is_localhost_request(req_lan))
+
+        req_spoof = SimpleNamespace(
+            headers={"x-forwarded-for": "172.20.10.2"},
+            client=SimpleNamespace(host="127.0.0.1"),
+        )
+        self.assertFalse(auth.is_localhost_request(req_spoof))
+
+    def test_music_root_jail_blocks_escape(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            music_dir = os.path.join(tmpdir, "Music")
+            outside_dir = os.path.join(tmpdir, "SecretDocs")
+            sub_music = os.path.join(music_dir, "HipHop")
+            os.makedirs(sub_music, exist_ok=True)
+            os.makedirs(outside_dir, exist_ok=True)
+
+            self.assertTrue(config.is_path_within_root(music_dir, music_dir))
+            self.assertTrue(config.is_path_within_root(sub_music, music_dir))
+            self.assertFalse(config.is_path_within_root(outside_dir, music_dir))
+            self.assertFalse(
+                config.is_path_within_root(os.path.join(music_dir, "..", "SecretDocs"), music_dir)
+            )
+
+            _, picker_err = folder_picker.list_subdirectories(outside_dir, root_dir=music_dir)
+            self.assertIsNotNone(picker_err)
+
+            tracks, scan_err = player.scan_audio_folder(outside_dir, allowed_root=music_dir)
+            self.assertEqual(tracks, [])
+            self.assertIsNotNone(scan_err)
 
 
 if __name__ == "__main__":

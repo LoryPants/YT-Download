@@ -8,6 +8,8 @@ from typing import Callable
 
 from nicegui import ui
 
+from config import get_music_root, is_path_within_root, resolve_safe_music_path
+
 INVALID_WIN_CHARS = set('<>:"/\\|?*')
 
 
@@ -56,10 +58,12 @@ def get_quick_shortcuts() -> list[tuple[str, str, str]]:
     return available
 
 
-def list_subdirectories(path: str) -> tuple[list[str], str | None]:
-    """List sorted visible subdirectories in path, handling permission errors gracefully."""
+def list_subdirectories(path: str, root_dir: str | None = None) -> tuple[list[str], str | None]:
+    """List sorted visible subdirectories in path, enforcing root_dir confinement if provided."""
     if not path:
         return [], "Percorso non valido."
+    if root_dir and not is_path_within_root(path, root_dir):
+        return [], "Accesso consentito solo alla cartella Musica e sottocartelle."
     try:
         entries = os.listdir(path)
     except PermissionError:
@@ -75,7 +79,7 @@ def list_subdirectories(path: str) -> tuple[list[str], str | None]:
             continue
         full = os.path.join(path, name)
         try:
-            if os.path.isdir(full):
+            if os.path.isdir(full) and (not root_dir or is_path_within_root(full, root_dir)):
                 dirs.append(name)
         except OSError:
             continue
@@ -83,8 +87,18 @@ def list_subdirectories(path: str) -> tuple[list[str], str | None]:
     return dirs, None
 
 
-def get_parent_dir(path: str) -> str:
-    """Return the parent directory, staying at the filesystem/drive root."""
+def get_parent_dir(path: str, root_dir: str | None = None) -> str:
+    """Return the parent directory, clamping at root_dir (or filesystem root)."""
+    if root_dir:
+        real_root = os.path.realpath(os.path.abspath(os.path.normpath(root_dir)))
+        if not path or not is_path_within_root(path, real_root):
+            return real_root
+        real_path = os.path.realpath(os.path.abspath(os.path.normpath(path)))
+        if os.path.normcase(real_path) == os.path.normcase(real_root):
+            return real_root
+        parent = os.path.dirname(real_path)
+        return parent if is_path_within_root(parent, real_root) else real_root
+
     if not path:
         return os.path.expanduser("~")
     normalized = os.path.normpath(path)
@@ -99,13 +113,30 @@ def get_parent_dir(path: str) -> str:
     return parent
 
 
-def get_breadcrumbs(path: str) -> list[tuple[str, str]]:
+def get_breadcrumbs(path: str, root_dir: str | None = None) -> list[tuple[str, str]]:
     """Split a path into clickable (label, full_path) breadcrumb segments."""
     if not path:
         return []
+
+    if root_dir:
+        real_root = os.path.realpath(os.path.abspath(os.path.normpath(root_dir)))
+        real_path = os.path.realpath(os.path.abspath(os.path.normpath(path)))
+        if not is_path_within_root(real_path, real_root):
+            return [(os.path.basename(real_root) or "Musica", real_root)]
+        crumbs: list[tuple[str, str]] = [(os.path.basename(real_root) or "Musica", real_root)]
+        rel = os.path.relpath(real_path, real_root)
+        if rel in (".", ""):
+            return crumbs
+        current = real_root
+        for part in rel.split(os.sep):
+            if part and part != ".":
+                current = os.path.join(current, part)
+                crumbs.append((part, current))
+        return crumbs
+
     normalized = os.path.normpath(path)
     drive, tail = os.path.splitdrive(normalized)
-    crumbs: list[tuple[str, str]] = []
+    crumbs = []
 
     if drive:
         root = f"{drive}\\"
@@ -126,8 +157,18 @@ def get_breadcrumbs(path: str) -> list[tuple[str, str]]:
     return crumbs
 
 
-def create_subdirectory(parent_path: str, folder_name: str) -> tuple[str | None, str | None]:
-    """Validate and create a new subdirectory inside parent_path."""
+def create_subdirectory(
+    parent_path: str,
+    folder_name: str,
+    root_dir: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Validate and create a new subdirectory inside parent_path (confined to root_dir)."""
+    if root_dir:
+        safe_parent, err = resolve_safe_music_path(parent_path, root_dir)
+        if err or not safe_parent:
+            return None, err
+        parent_path = safe_parent
+
     cleaned = (folder_name or "").strip()
     if not cleaned:
         return None, "Inserisci un nome per la nuova cartella."
@@ -135,6 +176,8 @@ def create_subdirectory(parent_path: str, folder_name: str) -> tuple[str | None,
         return None, "Il nome contiene caratteri non validi (< > : \" / \\ | ? *)."
 
     target = os.path.join(parent_path, cleaned)
+    if root_dir and not is_path_within_root(target, root_dir):
+        return None, "Accesso consentito solo alla cartella Musica e sottocartelle."
     try:
         os.makedirs(target, exist_ok=True)
         return os.path.normpath(target), None
@@ -152,10 +195,16 @@ class FolderPickerDialog:
         initial_path: str,
         recent_dirs: list[str],
         on_select: Callable[[str], None],
+        root_dir: str | None = None,
     ) -> None:
         self.on_select = on_select
-        self.recent_dirs = recent_dirs
-        self.current_path = self._resolve_start_path(initial_path)
+        self.root_dir = os.path.realpath(os.path.abspath(os.path.normpath(root_dir or get_music_root())))
+        try:
+            os.makedirs(self.root_dir, exist_ok=True)
+        except OSError:
+            pass
+        self.recent_dirs = [d for d in recent_dirs if is_path_within_root(d, self.root_dir)]
+        self.current_path = self._resolve_start_path(initial_path, self.root_dir)
 
         with ui.dialog() as self.dialog, ui.card().classes(
             "w-[95vw] sm:w-full max-w-2xl max-h-[90vh] bg-[#181B22] border border-gray-700 p-3.5 sm:p-5 gap-2.5"
@@ -163,41 +212,30 @@ class FolderPickerDialog:
             with ui.row().classes("w-full items-center justify-between no-wrap"):
                 with ui.row().classes("items-center gap-2 min-w-0"):
                     ui.icon("folder_open", color="primary").classes("text-xl sm:text-2xl shrink-0")
-                    ui.label("Cartella di destinazione").classes("text-base sm:text-lg font-semibold text-white truncate")
+                    ui.label("Cartella di destinazione (Musica)").classes("text-base sm:text-lg font-semibold text-white truncate")
                 ui.button(icon="close", on_click=self.dialog.close).props("flat round size=md color=grey")
 
-            # Drives & Quick Shortcuts
+            # Confined Shortcuts: Music root + recent subfolders inside Music
             with ui.row().classes("w-full flex-wrap items-center gap-1.5"):
-                for drive in get_windows_drives():
-                    ui.button(
-                        drive,
-                        icon="storage",
-                        on_click=lambda d=drive: self._navigate(d),
-                    ).props("outline dense size=sm color=grey-4").classes("text-xs")
+                ui.button(
+                    "Musica",
+                    icon="library_music",
+                    on_click=lambda: self._navigate(self.root_dir),
+                ).props("outline dense size=sm color=primary").classes("text-xs")
 
-                for label, icon, shortcut_path in get_quick_shortcuts():
+                for recent in self.recent_dirs[:4]:
+                    short_name = os.path.basename(os.path.normpath(recent)) or recent
                     ui.button(
-                        label,
-                        icon=icon,
-                        on_click=lambda p=shortcut_path: self._navigate(p),
-                    ).props("outline dense size=sm color=primary").classes("text-xs")
-
-            if self.recent_dirs:
-                with ui.row().classes("w-full flex-wrap items-center gap-1.5"):
-                    ui.label("Recenti:").classes("text-xs text-gray-400 mr-1")
-                    for recent in self.recent_dirs[:4]:
-                        short_name = os.path.basename(os.path.normpath(recent)) or recent
-                        ui.button(
-                            short_name,
-                            icon="history",
-                            on_click=lambda p=recent: self._navigate(p),
-                        ).props("flat dense size=sm color=amber").tooltip(recent).classes("text-xs")
+                        short_name,
+                        icon="history",
+                        on_click=lambda p=recent: self._navigate(p),
+                    ).props("flat dense size=sm color=amber").tooltip(recent).classes("text-xs")
 
             # Path bar + Up button
             with ui.row().classes("w-full items-center gap-2 no-wrap"):
                 ui.button(
                     icon="arrow_upward",
-                    on_click=lambda: self._navigate(get_parent_dir(self.current_path)),
+                    on_click=lambda: self._navigate(get_parent_dir(self.current_path, self.root_dir)),
                 ).props("outline dense color=grey-4").tooltip("Cartella superiore")
 
                 self.path_input = (
@@ -241,17 +279,14 @@ class FolderPickerDialog:
         self._render_view()
 
     @staticmethod
-    def _resolve_start_path(initial_path: str) -> str:
-        candidates = [initial_path, os.path.expanduser("~"), get_windows_drives()[0]]
-        for candidate in candidates:
-            if not candidate:
-                continue
+    def _resolve_start_path(initial_path: str, root_dir: str) -> str:
+        if initial_path and is_path_within_root(initial_path, root_dir):
             try:
-                if os.path.isdir(candidate):
-                    return os.path.normpath(candidate)
+                if os.path.isdir(initial_path):
+                    return os.path.realpath(os.path.abspath(os.path.normpath(initial_path)))
             except OSError:
-                continue
-        return os.getcwd()
+                pass
+        return root_dir
 
     def open(self) -> None:
         self.dialog.open()
@@ -260,22 +295,25 @@ class FolderPickerDialog:
         cleaned = (target_path or "").strip()
         if not cleaned:
             return
-        normalized = os.path.normpath(cleaned)
+        safe_path, err = resolve_safe_music_path(cleaned, self.root_dir)
+        if err or not safe_path:
+            ui.notify(err or "Percorso fuori dalla cartella Musica.", type="warning")
+            return
         try:
-            is_dir = os.path.isdir(normalized)
+            is_dir = os.path.isdir(safe_path)
         except OSError:
             is_dir = False
 
         if not is_dir:
-            ui.notify(f"Cartella non trovata: {normalized}", type="warning")
+            ui.notify(f"Cartella non trovata: {safe_path}", type="warning")
             return
 
-        self.current_path = normalized
+        self.current_path = safe_path
         self.path_input.value = self.current_path
         self._render_view()
 
     def _handle_create_folder(self) -> None:
-        new_path, err = create_subdirectory(self.current_path, self.new_folder_input.value)
+        new_path, err = create_subdirectory(self.current_path, self.new_folder_input.value, self.root_dir)
         if err:
             ui.notify(err, type="negative")
             return
@@ -286,17 +324,17 @@ class FolderPickerDialog:
 
     def _confirm_selection(self) -> None:
         selected = (self.path_input.value or self.current_path).strip()
-        if not selected:
-            ui.notify("Seleziona una cartella valida.", type="warning")
+        safe_path, err = resolve_safe_music_path(selected, self.root_dir)
+        if err or not safe_path:
+            ui.notify(err or "Seleziona una cartella valida dentro Musica.", type="warning")
             return
-        normalized = os.path.normpath(selected)
         self.dialog.close()
-        self.on_select(normalized)
+        self.on_select(safe_path)
 
     def _render_view(self) -> None:
         self.breadcrumbs_row.clear()
         with self.breadcrumbs_row:
-            crumbs = get_breadcrumbs(self.current_path)
+            crumbs = get_breadcrumbs(self.current_path, self.root_dir)
             for idx, (label, full_path) in enumerate(crumbs):
                 if idx > 0:
                     ui.label("/").classes("text-gray-500")
@@ -306,7 +344,7 @@ class FolderPickerDialog:
                 ).props("flat dense size=sm no-caps color=grey-3").classes("px-1 min-w-0")
 
         self.list_container.clear()
-        dirs, err = list_subdirectories(self.current_path)
+        dirs, err = list_subdirectories(self.current_path, self.root_dir)
         with self.list_container:
             if err:
                 with ui.column().classes("w-full items-center justify-center py-10 text-center gap-2"):

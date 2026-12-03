@@ -9,6 +9,7 @@
 - **Selezione dinamica della cartella**: esplora dischi e cartelle direttamente dal browser, usa le scorciatoie rapide (*Musica*, *Download*, *Desktop*, *Home*), passa con un click tra le **cartelle recenti** e crea nuove sottocartelle al volo.
 - **Progresso live e Cronologia**: barra di avanzamento in tempo reale con velocità, ETA, contatore brani nelle playlist, tasto **Annulla** e cronologia persistente (`history.json`).
 - **Player Audio integrato e leggero**: scheda dedicata con streaming nativo browser (zero decodifica lato server), cambio dinamico della cartella, coda di riproduzione, preferiti, ricerca, ordinamento (*Alfabetico*, *Artista*, *Durata*, *Recenti*), `-10s`/`+10s`, shuffle e ripeti.
+- **Autenticazione & Protezione Filesystem**: accesso protetto da login per tutti i dispositivi; la creazione e gestione degli utenti è consentita **solo da `localhost`** (`127.0.0.1`), mentre il selettore cartelle e il Player sono confinati esclusivamente alla cartella **Musica** e alle sue sottocartelle.
 - **Impostazioni Avanzate** (salvate automaticamente in `config.json`):
   - **Audio & Formato**: scelta tra `MP3`, `M4A (AAC)`, `Opus`, `FLAC (Lossless)` e `WAV`, con selezione del bitrate (`128`, `192`, `256`, `320 kbps` o *Migliore disponibile*).
   - **Playlist & Mix**: modalità *Brano singolo* oppure *Intera Playlist / Mix*, con creazione automatica di una sottocartella dedicata e limite massimo di brani scaricabili.
@@ -88,8 +89,8 @@ Apri il browser su **`http://127.0.0.1:5000`** oppure usa l'indirizzo di rete lo
   ```text
   GET http://<HOST>:5000/download?url=<URL_YOUTUBE>
   ```
-  Parametri query opzionali per `/download`:
-  - `folder`: sovrascrive temporaneamente la cartella di destinazione.
+  Parametri query opzionali per `/download` (richiede sessione o HTTP Basic Auth `Authorization: Basic ...`):
+  - `folder`: sovrascrive temporaneamente la cartella di destinazione (solo dentro `Musica`).
   - `playlist`: `true` oppure `false` per forzare la modalità playlist o brano singolo.
   - `delivery`: `local` (risposta JSON su disco), `client` (restituisce direttamente il file audio/ZIP al dispositivo) oppure `both` (salva su PC e invia al dispositivo).
 
@@ -100,7 +101,7 @@ Apri il browser su **`http://127.0.0.1:5000`** oppure usa l'indirizzo di rete lo
 | Variabile | Default | Descrizione |
 | :--- | :--- | :--- |
 | `YTFETCH_DOWNLOAD_DIR` | Cartella Musica locale (`/downloads` in Docker) | Cartella predefinita dei download |
-| `YTFETCH_DATA_DIR` | Directory del progetto (`/data` in Docker) | Directory in cui salvare `config.json`, `history.json` e `player_state.json` |
+| `YTFETCH_DATA_DIR` | Directory del progetto (`/data` in Docker) | Directory in cui salvare `config.json`, `history.json`, `player_state.json` e `users.json` |
 | `YTFETCH_COOKIES_PATH` | `cookies.txt` in `DATA_DIR` o root | Percorso esplicito al file `cookies.txt` |
 | `YTFETCH_HOST` | `0.0.0.0` | Indirizzo di ascolto del server |
 | `YTFETCH_PORT` | `5000` | Porta HTTP del server |
@@ -110,6 +111,7 @@ Apri il browser su **`http://127.0.0.1:5000`** oppure usa l'indirizzo di rete lo
 ## Struttura del progetto
 
 - `app.py` — Applicazione web NiceGUI e API `/info`, `/download`
+- `auth.py` — Autenticazione utenti, sessioni firmate HMAC e blocco gestione utenti a solo `localhost`
 - `config.py` — Gestione e persistenza delle impostazioni (`config.json`) e della cronologia (`history.json`)
 - `downloader.py` — Motore `yt-dlp` con progress hook, annullamento e supporto playlist
 - `folder_picker.py` — Selettore cartelle interattivo integrato nella UI

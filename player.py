@@ -12,6 +12,8 @@ from typing import Any
 
 import mutagen
 
+from config import get_music_root, is_path_within_root, resolve_safe_music_path
+
 AUDIO_EXTENSIONS: set[str] = {".mp3", ".m4a", ".opus", ".flac", ".wav", ".ogg"}
 _MAX_METADATA_CACHE = 5000
 _CACHE_LOCK = threading.Lock()
@@ -141,13 +143,22 @@ def _read_audio_metadata(path: str, mtime: float, size: int) -> tuple[str, str, 
     return result
 
 
-def scan_audio_folder(folder: str, recursive: bool = True) -> tuple[list[AudioTrack], str | None]:
-    """Scan a directory for supported audio files and return lightweight AudioTrack objects."""
+def scan_audio_folder(
+    folder: str,
+    recursive: bool = True,
+    allowed_root: str | None = None,
+) -> tuple[list[AudioTrack], str | None]:
+    """Scan a directory inside allowed_root (default Music) for supported audio files."""
     cleaned = (folder or "").strip()
     if not cleaned:
         return [], "Nessuna cartella selezionata."
 
-    root = os.path.abspath(os.path.normpath(cleaned))
+    effective_root = allowed_root or get_music_root()
+    safe_root, err = resolve_safe_music_path(cleaned, effective_root)
+    if err or not safe_root:
+        return [], err
+
+    root = safe_root
     try:
         if not os.path.isdir(root):
             return [], f"Cartella non trovata: {root}"
@@ -159,7 +170,13 @@ def scan_audio_folder(folder: str, recursive: bool = True) -> tuple[list[AudioTr
         if recursive:
             for dirpath, dirnames, filenames in os.walk(root):
                 dirnames[:] = sorted(
-                    [d for d in dirnames if not d.startswith(".") and not d.startswith("$")],
+                    [
+                        d
+                        for d in dirnames
+                        if not d.startswith(".")
+                        and not d.startswith("$")
+                        and is_path_within_root(os.path.join(dirpath, d), effective_root)
+                    ],
                     key=str.casefold,
                 )
                 for fname in filenames:
@@ -167,6 +184,8 @@ def scan_audio_folder(folder: str, recursive: bool = True) -> tuple[list[AudioTr
                     if ext not in AUDIO_EXTENSIONS:
                         continue
                     full_path = os.path.join(dirpath, fname)
+                    if not is_path_within_root(full_path, effective_root):
+                        continue
                     track = _build_track(full_path, ext)
                     if track is not None:
                         tracks.append(track)
@@ -176,7 +195,7 @@ def scan_audio_folder(folder: str, recursive: bool = True) -> tuple[list[AudioTr
                 if ext not in AUDIO_EXTENSIONS:
                     continue
                 full_path = os.path.join(root, fname)
-                if os.path.isfile(full_path):
+                if os.path.isfile(full_path) and is_path_within_root(full_path, effective_root):
                     track = _build_track(full_path, ext)
                     if track is not None:
                         tracks.append(track)

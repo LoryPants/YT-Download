@@ -6,6 +6,8 @@ __pycache__/
 config.json
 history.json
 player_state.json
+users.json
+.auth_secret
 cookies.txt
 tests/
 backup.txt

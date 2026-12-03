@@ -64,6 +64,43 @@ def get_default_download_dir() -> str:
     return os.path.join(os.path.expanduser("~"), "Music")
 
 
+def get_music_root() -> str:
+    """Return the canonical Music root folder allowed for browsing, downloads, and playback."""
+    return os.path.realpath(os.path.abspath(get_default_download_dir()))
+
+
+def is_path_within_root(path: str, root: str | None = None) -> bool:
+    """Return True if path resolves inside root (or equal to root), preventing traversal."""
+    if not path or not str(path).strip():
+        return False
+    base_root = root if root else get_music_root()
+    try:
+        real_root = os.path.realpath(os.path.abspath(os.path.normpath(base_root)))
+        real_target = os.path.realpath(os.path.abspath(os.path.normpath(path)))
+        common = os.path.commonpath([real_root, real_target])
+        return os.path.normcase(common) == os.path.normcase(real_root)
+    except (ValueError, OSError):
+        return False
+
+
+def resolve_safe_music_path(path: str, root: str | None = None) -> tuple[str | None, str | None]:
+    """Validate that path stays strictly inside the allowed Music root folder."""
+    base_root = root if root else get_music_root()
+    cleaned = (path or "").strip()
+    if not cleaned:
+        return None, "Percorso cartella non valido."
+    if not is_path_within_root(cleaned, base_root):
+        return None, f"Accesso consentito solo alla cartella Musica ({base_root}) e sottocartelle."
+    return os.path.realpath(os.path.abspath(os.path.normpath(cleaned))), None
+
+
+def clamp_to_music_root(path: str, root: str | None = None) -> str:
+    """Return normalized path if inside Music root, otherwise fall back to Music root."""
+    base_root = os.path.realpath(os.path.abspath(os.path.normpath(root or get_music_root())))
+    safe, _ = resolve_safe_music_path(path, base_root)
+    return safe if safe else base_root
+
+
 @dataclass
 class DownloadSettings:
     """User-configurable download and yt-dlp preferences."""

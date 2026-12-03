@@ -21,10 +21,22 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from nicegui import Client, app, ui
 from starlette.background import BackgroundTask
 
+from auth import (
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_SECONDS,
+    authenticate_user,
+    create_session_token,
+    create_user,
+    delete_user,
+    get_authenticated_user,
+    has_any_users,
+    is_localhost_request,
+    list_users,
+)
 from config import (
     AUDIO_FORMATS,
     AUDIO_QUALITIES,
@@ -35,12 +47,16 @@ from config import (
     PLAYER_CLIENTS,
     THUMBNAIL_SUPPORTED_FORMATS,
     DownloadSettings,
+    clamp_to_music_root,
     clear_history,
     cookies_file_exists,
+    get_music_root,
+    is_path_within_root,
     load_history,
     load_player_state,
     load_settings,
     reset_settings,
+    resolve_safe_music_path,
     save_history,
     save_player_state,
     save_settings,
@@ -113,8 +129,12 @@ def _parse_device_label(user_agent: str | None) -> str:
     return f"{os_name} ({client_name})"
 
 
-def _extract_client_info(request: Request | None, client_id: str | None = None) -> dict[str, str]:
-    """Build client IP, device label, and short session ID from a request."""
+def _extract_client_info(
+    request: Request | None,
+    client_id: str | None = None,
+    username: str | None = None,
+) -> dict[str, str]:
+    """Build client IP, device label, authenticated user, and short session ID from a request."""
     ip = "unknown"
     user_agent = ""
     if request is not None:
@@ -130,11 +150,13 @@ def _extract_client_info(request: Request | None, client_id: str | None = None) 
 
     device = _parse_device_label(user_agent)
     short_id = client_id[:8] if client_id else "api"
+    user_part = f"user:{username} | " if username else ""
     return {
         "ip": ip,
         "device": device,
         "id": short_id,
-        "label": f"{ip} | {device} | id:{short_id}",
+        "username": username or "",
+        "label": f"{user_part}{ip} | {device} | id:{short_id}",
     }
 
 
@@ -179,10 +201,13 @@ def _is_interactive_windows_desktop() -> bool:
 
 
 def _open_folder_in_explorer(path: str) -> tuple[bool, str]:
-    """Open the given folder in Windows File Explorer when running in an interactive desktop."""
+    """Open the given Music folder in Windows File Explorer when running in an interactive desktop."""
     if not path or not str(path).strip():
         return False, "Nessuna cartella configurata."
-    abs_path = os.path.abspath(os.path.normpath(path))
+    safe_path, err = resolve_safe_music_path(path)
+    if err or not safe_path:
+        return False, err or "Accesso consentito solo alla cartella Musica."
+    abs_path = os.path.abspath(safe_path)
     try:
         os.makedirs(abs_path, exist_ok=True)
         if os.name != "nt":
@@ -212,13 +237,13 @@ _NATIVE_PICKER_SCRIPT = (
     "import sys, tkinter as tk; from tkinter import filedialog; "
     "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
     "p = filedialog.askdirectory(initialdir=sys.argv[1] if len(sys.argv) > 1 else '', "
-    "title='Seleziona cartella di destinazione'); "
+    "title='Seleziona cartella dentro Musica'); "
     "print(p or '', end=''); r.destroy()"
 )
 
 
 def _pick_folder_native_windows(initial_dir: str) -> tuple[str | None, str | None]:
-    """Open native Windows folder dialog via isolated tkinter subprocess."""
+    """Open native Windows folder dialog confined to Music root via isolated tkinter subprocess."""
     if os.name != "nt":
         return None, "Selettore nativo disponibile solo su Windows locale."
     if not _is_interactive_windows_desktop():
@@ -226,7 +251,14 @@ def _pick_folder_native_windows(initial_dir: str) -> tuple[str | None, str | Non
             None,
             "Server avviato in sessione isolata: avvia ytFetch con start-ytfetch.bat per usare la finestra nativa di Windows.",
         )
-    target_init = initial_dir if initial_dir and os.path.isdir(initial_dir) else os.path.expanduser("~")
+    music_root = get_music_root()
+    try:
+        os.makedirs(music_root, exist_ok=True)
+    except OSError:
+        pass
+    target_init = clamp_to_music_root(initial_dir, music_root)
+    if not os.path.isdir(target_init):
+        target_init = music_root
     try:
         proc = subprocess.run(
             [sys.executable, "-B", "-c", _NATIVE_PICKER_SCRIPT, target_init],
@@ -238,7 +270,12 @@ def _pick_folder_native_windows(initial_dir: str) -> tuple[str | None, str | Non
             err = (proc.stderr or "").strip() or "Errore durante l'apertura della finestra Windows."
             return None, err
         selected = (proc.stdout or "").strip()
-        return (os.path.normpath(selected), None) if selected else (None, None)
+        if not selected:
+            return None, None
+        safe_selected, err = resolve_safe_music_path(selected, music_root)
+        if err or not safe_selected:
+            return None, err
+        return safe_selected, None
     except Exception as exc:
         return None, f"Impossibile aprire la finestra di selezione Windows: {exc}"
 
@@ -334,15 +371,124 @@ def _record_history(
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Authentication & Localhost-Only User Management Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/auth/login")
+async def api_auth_login(request: Request) -> JSONResponse:
+    """Authenticate user credentials and issue an HttpOnly signed session cookie."""
+    client_info = _extract_client_info(request)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "Richiesta JSON non valida."}, status_code=400)
+
+    username = str((body or {}).get("username") or "").strip()
+    password = str((body or {}).get("password") or "")
+    authed = authenticate_user(username, password)
+    if not authed:
+        _log_event("AUTH-ERR", client_info, f"Login fallito per '{username or '?'}'")
+        return JSONResponse({"error": "Credenziali non valide."}, status_code=401)
+
+    token = create_session_token(authed)
+    _log_event("AUTH-OK", _extract_client_info(request, username=authed), "Accesso effettuato")
+    resp = JSONResponse({"success": True, "username": authed}, status_code=200)
+    resp.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        max_age=SESSION_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        path="/",
+    )
+    return resp
+
+
+@app.post("/api/auth/logout")
+async def api_auth_logout(request: Request) -> JSONResponse:
+    """Clear the session cookie."""
+    user = get_authenticated_user(request)
+    _log_event("LOGOUT", _extract_client_info(request, username=user), "Sessione chiusa")
+    resp = JSONResponse({"success": True}, status_code=200)
+    resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return resp
+
+
+@app.get("/api/auth/users")
+async def api_auth_list_users(request: Request) -> JSONResponse:
+    """List configured usernames (strictly localhost-only)."""
+    if not is_localhost_request(request):
+        return JSONResponse({"error": "Gestione utenze consentita solo da localhost."}, status_code=403)
+    return JSONResponse({"users": list_users()}, status_code=200)
+
+
+@app.post("/api/auth/users")
+async def api_auth_create_user(request: Request) -> JSONResponse:
+    """Create a new user account (strictly localhost-only)."""
+    client_info = _extract_client_info(request)
+    if not is_localhost_request(request):
+        _log_event("AUTH-BLK", client_info, "Tentativo creazione utente da remoto bloccato")
+        return JSONResponse({"error": "La creazione delle utenze è consentita solo da localhost."}, status_code=403)
+
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "Richiesta JSON non valida."}, status_code=400)
+
+    username = str((body or {}).get("username") or "").strip()
+    password = str((body or {}).get("password") or "")
+    auto_login = bool((body or {}).get("auto_login", False))
+
+    ok, msg = create_user(username, password)
+    if not ok:
+        return JSONResponse({"error": msg}, status_code=400)
+
+    _log_event("USER-ADD", client_info, f"Creato utente '{username}'")
+    resp = JSONResponse({"success": True, "message": msg, "username": username}, status_code=201)
+    if auto_login:
+        token = create_session_token(username)
+        resp.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            max_age=SESSION_TTL_SECONDS,
+            httponly=True,
+            samesite="lax",
+            path="/",
+        )
+    return resp
+
+
+@app.delete("/api/auth/users/{username}")
+async def api_auth_delete_user(username: str, request: Request) -> JSONResponse:
+    """Delete an existing user account (strictly localhost-only)."""
+    client_info = _extract_client_info(request)
+    if not is_localhost_request(request):
+        _log_event("AUTH-BLK", client_info, f"Tentativo eliminazione utente '{username}' da remoto bloccato")
+        return JSONResponse({"error": "La gestione delle utenze è consentita solo da localhost."}, status_code=403)
+
+    ok, msg = delete_user(username)
+    if not ok:
+        return JSONResponse({"error": msg}, status_code=400)
+    _log_event("USER-DEL", client_info, f"Eliminato utente '{username}'")
+    return JSONResponse({"success": True, "message": msg}, status_code=200)
+
+
 @app.get("/api/player/stream/{track_id}")
 async def api_player_stream(track_id: str, request: Request):
-    """Stream a local audio track with native HTTP Range support."""
-    client_info = _extract_client_info(request)
+    """Stream a local audio track (authenticated & Music-confined) with HTTP Range support."""
+    user = get_authenticated_user(request)
+    if not user:
+        return JSONResponse({"error": "Autenticazione richiesta."}, status_code=401)
+    client_info = _extract_client_info(request, username=user)
     with PLAYER_TRACKS_LOCK:
         file_path = PLAYER_TRACK_MAP.get(track_id)
 
     if not file_path or not os.path.isfile(file_path):
         return JSONResponse({"error": "Brano non trovato."}, status_code=404)
+    if not is_path_within_root(file_path, get_music_root()):
+        return JSONResponse({"error": "Accesso consentito solo alla cartella Musica."}, status_code=403)
 
     _log_event("PLAY", client_info, f"Stream '{os.path.basename(file_path)}'")
     media_type = mimetypes.guess_type(file_path)[0] or "audio/mpeg"
@@ -350,13 +496,18 @@ async def api_player_stream(track_id: str, request: Request):
 
 
 @app.get("/api/player/artwork/{track_id}")
-async def api_player_artwork(track_id: str):
-    """Extract and serve embedded track artwork on demand."""
+async def api_player_artwork(track_id: str, request: Request):
+    """Extract and serve embedded track artwork on demand (authenticated & Music-confined)."""
+    user = get_authenticated_user(request)
+    if not user:
+        return JSONResponse({"error": "Autenticazione richiesta."}, status_code=401)
     with PLAYER_TRACKS_LOCK:
         file_path = PLAYER_TRACK_MAP.get(track_id)
 
     if not file_path or not os.path.isfile(file_path):
         return JSONResponse({"error": "Artwork non disponibile."}, status_code=404)
+    if not is_path_within_root(file_path, get_music_root()):
+        return JSONResponse({"error": "Accesso consentito solo alla cartella Musica."}, status_code=403)
 
     extracted = await asyncio.to_thread(extract_track_artwork, file_path)
     if not extracted:
@@ -372,8 +523,11 @@ async def api_player_artwork(track_id: str):
 
 @app.get("/api/file/{token}")
 async def api_serve_client_file(token: str, request: Request):
-    """Serve a prepared audio file or playlist ZIP for client browser download."""
-    client_info = _extract_client_info(request)
+    """Serve a prepared audio file or playlist ZIP for authenticated client download."""
+    user = get_authenticated_user(request)
+    if not user:
+        return JSONResponse({"error": "Autenticazione richiesta."}, status_code=401)
+    client_info = _extract_client_info(request, username=user)
     _cleanup_expired_client_files()
     with CLIENT_FILES_LOCK:
         entry = PENDING_CLIENT_FILES.get(token)
@@ -393,8 +547,11 @@ async def api_serve_client_file(token: str, request: Request):
 
 @app.get("/info")
 async def api_info(request: Request, url: str | None = None) -> JSONResponse:
-    """Return video or playlist metadata as JSON."""
-    client_info = _extract_client_info(request)
+    """Return video or playlist metadata as JSON (authenticated)."""
+    user = get_authenticated_user(request)
+    if not user:
+        return JSONResponse({"error": "Autenticazione richiesta."}, status_code=401)
+    client_info = _extract_client_info(request, username=user)
     if not url or not url.strip():
         return JSONResponse({"error": "No 'url' query parameter provided."}, status_code=400)
 
@@ -416,14 +573,22 @@ async def api_download(
     playlist: str | None = None,
     delivery: str | None = None,
 ):
-    """Download audio locally and/or stream it directly to the requesting client."""
-    client_info = _extract_client_info(request)
+    """Download audio locally (confined to Music) and/or stream to authenticated client."""
+    user = get_authenticated_user(request)
+    if not user:
+        return JSONResponse({"error": "Autenticazione richiesta."}, status_code=401)
+    client_info = _extract_client_info(request, username=user)
     if not url or not url.strip():
         return JSONResponse({"error": "No 'url' query parameter provided."}, status_code=400)
 
+    music_root = get_music_root()
     settings = load_settings()
+    settings.download_dir = clamp_to_music_root(settings.download_dir, music_root)
     if folder and folder.strip():
-        settings.download_dir = os.path.normpath(folder.strip())
+        safe_folder, folder_err = resolve_safe_music_path(folder.strip(), music_root)
+        if folder_err or not safe_folder:
+            return JSONResponse({"error": folder_err or "Cartella fuori da Musica."}, status_code=403)
+        settings.download_dir = safe_folder
     if playlist is not None:
         lowered = playlist.strip().lower()
         if lowered in {"true", "1", "yes", "on"}:
@@ -518,10 +683,144 @@ async def api_download(
 # ---------------------------------------------------------------------------
 
 
+@ui.page("/login")
+def login_page(client: Client):
+    """Render login / localhost-only initial user setup page."""
+    if get_authenticated_user(client.request):
+        return RedirectResponse("/", status_code=302)
+
+    ui.colors(
+        primary="#FF4757",
+        secondary="#2F3542",
+        accent="#FF6B81",
+        dark="#181B22",
+        dark_page="#0F1117",
+        positive="#2ED573",
+        negative="#FF4757",
+        warning="#FFA502",
+        info="#3742FA",
+    )
+    ui.dark_mode(True)
+    ui.add_head_html(
+        """
+        <meta name="theme-color" content="#0F1117">
+        <meta name="apple-mobile-web-app-capable" content="yes">
+        <meta name="mobile-web-app-capable" content="yes">
+        <style>html, body { overflow-x: hidden; -webkit-tap-highlight-color: transparent; }</style>
+        """
+    )
+    ui.query("body").classes("bg-[#0F1117] text-gray-100 overflow-x-hidden")
+
+    is_local = is_localhost_request(client.request)
+    users_exist = has_any_users()
+
+    with ui.column().classes("w-full min-h-screen items-center justify-center p-4"):
+        with ui.card().classes("w-full max-w-md bg-[#181B22] border border-gray-800 p-6 gap-4"):
+            with ui.row().classes("items-center gap-2.5"):
+                ui.icon("music_note", color="primary").classes("text-3xl")
+                with ui.column().classes("gap-0"):
+                    ui.label("ytFetch").classes("text-xl font-bold text-white leading-tight")
+                    ui.label("Accesso protetto").classes("text-xs text-gray-400")
+
+            if not users_exist and is_local:
+                ui.label("Configurazione iniziale (solo localhost)").classes("text-sm font-semibold text-amber-300")
+                ui.label(
+                    "Crea il primo account per proteggere ytFetch. Potrai creare altri utenti solo accedendo da questo PC (localhost)."
+                ).classes("text-xs text-gray-400")
+
+                setup_user = ui.input("Nuovo username", placeholder="es. Lory").props("outlined dark").classes("w-full")
+                setup_pass = ui.input("Password (min 4 caratteri)", password=True, password_toggle_button=True).props(
+                    "outlined dark"
+                ).classes("w-full")
+                setup_err = ui.label("").classes("text-xs text-red-400")
+                setup_err.set_visibility(False)
+
+                async def _do_setup() -> None:
+                    u = (setup_user.value or "").strip()
+                    p = setup_pass.value or ""
+                    res = await ui.run_javascript(
+                        f"""
+                        return await (async () => {{
+                            const r = await fetch('/api/auth/users', {{
+                                method: 'POST',
+                                credentials: 'same-origin',
+                                headers: {{'Content-Type': 'application/json'}},
+                                body: JSON.stringify({{username: {json.dumps(u)}, password: {json.dumps(p)}, auto_login: true}})
+                            }});
+                            const d = await r.json().catch(() => ({{}}));
+                            if (r.ok) {{ window.location.href = '/'; return null; }}
+                            return d.error || 'Errore creazione utente.';
+                        }})();
+                        """,
+                        timeout=10.0,
+                    )
+                    if res:
+                        setup_err.set_text(str(res))
+                        setup_err.set_visibility(True)
+
+                ui.button("Crea account e accedi", icon="person_add", on_click=_do_setup).props(
+                    "unelevated color=primary"
+                ).classes("w-full min-h-[44px] font-semibold")
+            elif not users_exist:
+                with ui.row().classes("items-start gap-2 bg-amber-950/40 border border-amber-700/60 rounded p-3"):
+                    ui.icon("lock", color="warning").classes("text-xl shrink-0")
+                    ui.label(
+                        "Nessun account configurato. Per motivi di sicurezza, il primo utente può essere creato solo dal PC locale aprendo http://127.0.0.1:5000."
+                    ).classes("text-xs text-amber-200")
+            else:
+                login_user = ui.input("Username").props("outlined dark autocomplete=username").classes("w-full")
+                login_pass = (
+                    ui.input("Password", password=True, password_toggle_button=True)
+                    .props("outlined dark autocomplete=current-password")
+                    .classes("w-full")
+                )
+                login_err = ui.label("").classes("text-xs text-red-400")
+                login_err.set_visibility(False)
+
+                async def _do_login() -> None:
+                    u = (login_user.value or "").strip()
+                    p = login_pass.value or ""
+                    res = await ui.run_javascript(
+                        f"""
+                        return await (async () => {{
+                            const r = await fetch('/api/auth/login', {{
+                                method: 'POST',
+                                credentials: 'same-origin',
+                                headers: {{'Content-Type': 'application/json'}},
+                                body: JSON.stringify({{username: {json.dumps(u)}, password: {json.dumps(p)}}})
+                            }});
+                            const d = await r.json().catch(() => ({{}}));
+                            if (r.ok) {{ window.location.href = '/'; return null; }}
+                            return d.error || 'Credenziali non valide.';
+                        }})();
+                        """,
+                        timeout=10.0,
+                    )
+                    if res:
+                        login_err.set_text(str(res))
+                        login_err.set_visibility(True)
+
+                login_pass.on("keydown.enter", _do_login)
+                ui.button("Accedi", icon="login", on_click=_do_login).props("unelevated color=primary").classes(
+                    "w-full min-h-[44px] font-semibold"
+                )
+
+
 @ui.page("/")
-def main_page(client: Client) -> None:
-    """Render the ytFetch web interface."""
-    client_info = _extract_client_info(client.request, client_id=client.id)
+def main_page(client: Client):
+    """Render the ytFetch web interface (authenticated & confined to Music root)."""
+    current_user = get_authenticated_user(client.request)
+    if not current_user:
+        return RedirectResponse("/login", status_code=302)
+
+    is_local_admin = is_localhost_request(client.request)
+    music_root = get_music_root()
+    try:
+        os.makedirs(music_root, exist_ok=True)
+    except OSError:
+        pass
+
+    client_info = _extract_client_info(client.request, client_id=client.id, username=current_user)
     _log_event("CONNECT", client_info, "Sessione UI aperta")
     ui.colors(
         primary="#FF4757",
@@ -549,6 +848,10 @@ def main_page(client: Client) -> None:
     ui.query("body").classes("bg-[#0F1117] text-gray-100 overflow-x-hidden")
 
     current_settings = load_settings()
+    current_settings.download_dir = clamp_to_music_root(current_settings.download_dir, music_root)
+    current_settings.recent_dirs = [
+        d for d in current_settings.recent_dirs if is_path_within_root(d, music_root)
+    ] or [current_settings.download_dir]
     state: dict[str, Any] = current_settings.to_dict()
     lan_ip = get_lan_ip()
 
@@ -650,11 +953,13 @@ def main_page(client: Client) -> None:
             _render_recent_dirs()
 
     def _apply_folder(selected_path: str) -> None:
-        cleaned = (selected_path or "").strip()
-        if not cleaned:
-            ui.notify("Percorso cartella non valido.", type="warning")
+        safe_path, err = resolve_safe_music_path(selected_path, music_root)
+        if err or not safe_path:
+            ui.notify(err or "Accesso consentito solo alla cartella Musica.", type="warning")
+            if "folder_input" in ui_refs:
+                ui_refs["folder_input"].value = state["download_dir"]
             return
-        state["download_dir"] = os.path.normpath(cleaned)
+        state["download_dir"] = safe_path
         if "folder_input" in ui_refs:
             ui_refs["folder_input"].value = state["download_dir"]
         _persist_state(add_recent=True)
@@ -665,6 +970,7 @@ def main_page(client: Client) -> None:
             initial_path=str(state.get("download_dir", "")),
             recent_dirs=list(state.get("recent_dirs", [])),
             on_select=_apply_folder,
+            root_dir=music_root,
         )
         picker.open()
 
@@ -791,6 +1097,18 @@ def main_page(client: Client) -> None:
 
                 ui.button(icon="wifi", on_click=lan_dialog.open).props("flat round size=md color=grey-4").tooltip(
                     f"Accesso rete: http://{lan_ip}:5000"
+                )
+
+                ui.badge(current_user, color="secondary").classes("hidden sm:inline-flex text-xs px-2.5 py-1")
+
+                async def _do_logout() -> None:
+                    await ui.run_javascript(
+                        "await fetch('/api/auth/logout', {method:'POST', credentials:'same-origin'}); window.location.href='/login';",
+                        timeout=5.0,
+                    )
+
+                ui.button(icon="logout", on_click=_do_logout).props("flat round size=md color=grey-4").tooltip(
+                    f"Esci ({current_user})"
                 )
 
     # -----------------------------------------------------------------------
@@ -1272,6 +1590,70 @@ def main_page(client: Client) -> None:
                         "outline dense color=warning"
                     ).classes("w-full sm:w-auto min-h-[38px]")
 
+                if is_local_admin:
+                    with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-5 gap-3"):
+                        with ui.row().classes("items-center justify-between gap-2 flex-wrap"):
+                            with ui.row().classes("items-center gap-2"):
+                                ui.icon("manage_accounts", color="primary").classes("text-xl")
+                                ui.label("Gestione Utenti (solo localhost)").classes("text-base font-semibold text-white")
+                            ui.badge("Accesso locale verificato", color="positive").classes("text-xs")
+
+                        users_list_col = ui.column().classes("w-full gap-1.5")
+
+                        def _render_users_mgmt() -> None:
+                            users_list_col.clear()
+                            with users_list_col:
+                                all_users = list_users()
+                                for u_info in all_users:
+                                    uname = u_info["username"]
+                                    is_self = uname.casefold() == current_user.casefold()
+                                    with ui.row().classes(
+                                        "w-full items-center justify-between gap-2 px-3 py-2 rounded bg-[#0F1117] border border-gray-800"
+                                    ):
+                                        with ui.row().classes("items-center gap-2 min-w-0"):
+                                            ui.icon("person", color="primary" if is_self else "grey").classes("text-lg")
+                                            ui.label(uname + (" (tu)" if is_self else "")).classes("text-sm text-white")
+                                            if u_info.get("created_at"):
+                                                ui.label(u_info["created_at"]).classes("text-xs text-gray-500")
+                                        if not is_self and len(all_users) > 1:
+                                            ui.button(
+                                                icon="delete",
+                                                on_click=lambda target=uname: _delete_user_action(target),
+                                            ).props("flat round dense color=negative").tooltip(f"Elimina {uname}")
+
+                        def _delete_user_action(target_user: str) -> None:
+                            if target_user.casefold() == current_user.casefold():
+                                ui.notify("Non puoi eliminare il tuo account attivo.", type="warning")
+                                return
+                            ok, msg = delete_user(target_user)
+                            ui.notify(msg, type="positive" if ok else "negative")
+                            if ok:
+                                _log_event("USER-DEL", client_info, f"Eliminato utente '{target_user}'")
+                                _render_users_mgmt()
+
+                        with ui.element("div").classes("w-full flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-2 border-t border-gray-800"):
+                            new_uname_input = ui.input("Nuovo username").props("outlined dense dark").classes("w-full sm:flex-1")
+                            new_pass_input = ui.input("Password", password=True, password_toggle_button=True).props(
+                                "outlined dense dark"
+                            ).classes("w-full sm:flex-1")
+
+                            def _create_user_action() -> None:
+                                u_val = (new_uname_input.value or "").strip()
+                                p_val = new_pass_input.value or ""
+                                ok, msg = create_user(u_val, p_val)
+                                ui.notify(msg, type="positive" if ok else "negative")
+                                if ok:
+                                    _log_event("USER-ADD", client_info, f"Creato utente '{u_val}'")
+                                    new_uname_input.value = ""
+                                    new_pass_input.value = ""
+                                    _render_users_mgmt()
+
+                            ui.button("Crea utente", icon="person_add", on_click=_create_user_action).props(
+                                "unelevated dense color=primary"
+                            ).classes("min-h-[40px] px-4")
+
+                        _render_users_mgmt()
+
             # ===============================================================
             # TAB 3: CRONOLOGIA
             # ===============================================================
@@ -1297,6 +1679,10 @@ def main_page(client: Client) -> None:
             # ===============================================================
             with ui.tab_panel("player").classes("p-0 gap-3 sm:gap-4 flex flex-col"):
                 p_pref = load_player_state(default_dir=state["download_dir"])
+                p_pref["player_dir"] = clamp_to_music_root(p_pref["player_dir"], music_root)
+                p_pref["player_recent_dirs"] = [
+                    d for d in p_pref.get("player_recent_dirs", []) if is_path_within_root(d, music_root)
+                ] or [p_pref["player_dir"]]
                 favorites_set: set[str] = set(p_pref.get("favorites") or [])
                 player_runtime: dict[str, Any] = {
                     "tracks": [],
@@ -2001,6 +2387,7 @@ def main_page(client: Client) -> None:
                         scan_audio_folder,
                         p_pref["player_dir"],
                         bool(p_pref["recursive"]),
+                        music_root,
                     )
                     with PLAYER_TRACKS_LOCK:
                         for tr in tracks:
@@ -2014,14 +2401,14 @@ def main_page(client: Client) -> None:
                     _apply_filters_and_render()
 
                 async def _set_player_folder(folder_path: str) -> None:
-                    cleaned = (folder_path or "").strip()
-                    if not cleaned:
+                    safe_path, err = resolve_safe_music_path(folder_path, music_root)
+                    if err or not safe_path:
+                        ui.notify(err or "Accesso consentito solo alla cartella Musica.", type="warning")
                         return
-                    norm = os.path.normpath(cleaned)
-                    p_pref["player_dir"] = norm
-                    _add_player_recent_dir(norm)
+                    p_pref["player_dir"] = safe_path
+                    _add_player_recent_dir(safe_path)
                     _save_player_prefs()
-                    player_folder_lbl.set_text(norm)
+                    player_folder_lbl.set_text(safe_path)
                     _render_player_recent_dirs()
                     await _scan_player_library(force=True)
 
@@ -2030,6 +2417,7 @@ def main_page(client: Client) -> None:
                         initial_path=p_pref["player_dir"],
                         recent_dirs=list(p_pref.get("player_recent_dirs", [])),
                         on_select=lambda p: asyncio.create_task(_set_player_folder(p)),
+                        root_dir=music_root,
                     )
                     picker.open()
 
