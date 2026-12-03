@@ -5,6 +5,7 @@
 ## Funzionalità principali
 
 - **Interfaccia moderna Dark-Mode**: UI reattiva in Python con anteprima del brano o della playlist, controlli rapidi e finestra informativa per l'accesso da rete locale.
+- **Destinazione flessibile a runtime**: scegli direttamente dalla UI se salvare i brani **Sul PC**, inviarli **Su questo dispositivo** (download diretto nel browser come file audio o ZIP per le playlist), oppure **Entrambi**.
 - **Selezione dinamica della cartella**: esplora dischi e cartelle direttamente dal browser, usa le scorciatoie rapide (*Musica*, *Download*, *Desktop*, *Home*), passa con un click tra le **cartelle recenti** e crea nuove sottocartelle al volo.
 - **Progresso live e Cronologia**: barra di avanzamento in tempo reale con velocità, ETA, contatore brani nelle playlist, tasto **Annulla** e cronologia dei download della sessione.
 - **Impostazioni Avanzate** (salvate automaticamente in `config.json`):
@@ -49,7 +50,7 @@ Una volta avviato, apri il browser su:
 #### Personalizzare la cartella Musica e i cookies su Docker
 In `docker-compose.yml` i volumi predefiniti sono:
 - `./downloads:/downloads` — cartella in cui vengono salvati i brani (puoi sostituirla, ad esempio, con `C:\Users\<TUO_UTENTE>\Music:/downloads`).
-- `./docker-data:/data` — conserva `config.json` tra un riavvio e l'altro. Per usare `cookies.txt` nel container, copia il file in `./docker-data/cookies.txt` e attiva l'opzione nelle *Impostazioni Avanzate*.
+- `./docker-data:/data` — conserva `config.json` e la cronologia (`history.json`) tra un riavvio e l'altro. Per usare `cookies.txt` nel container, copia il file in `./docker-data/cookies.txt` e attiva l'opzione nelle *Impostazioni Avanzate*.
 
 ---
 
@@ -82,13 +83,14 @@ Apri il browser su **`http://127.0.0.1:5000`** oppure usa l'indirizzo di rete lo
   ```text
   GET http://<HOST>:5000/info?url=<URL_YOUTUBE>
   ```
-- **Download immediato (JSON):**
+- **Download immediato (JSON o file diretto):**
   ```text
   GET http://<HOST>:5000/download?url=<URL_YOUTUBE>
   ```
   Parametri query opzionali per `/download`:
   - `folder`: sovrascrive temporaneamente la cartella di destinazione.
   - `playlist`: `true` oppure `false` per forzare la modalità playlist o brano singolo.
+  - `delivery`: `local` (risposta JSON su disco), `client` (restituisce direttamente il file audio/ZIP al dispositivo) oppure `both` (salva su PC e invia al dispositivo).
 
 ---
 
@@ -97,7 +99,7 @@ Apri il browser su **`http://127.0.0.1:5000`** oppure usa l'indirizzo di rete lo
 | Variabile | Default | Descrizione |
 | :--- | :--- | :--- |
 | `YTFETCH_DOWNLOAD_DIR` | Cartella Musica locale (`/downloads` in Docker) | Cartella predefinita dei download |
-| `YTFETCH_DATA_DIR` | Directory del progetto (`/data` in Docker) | Directory in cui salvare `config.json` |
+| `YTFETCH_DATA_DIR` | Directory del progetto (`/data` in Docker) | Directory in cui salvare `config.json` e `history.json` |
 | `YTFETCH_COOKIES_PATH` | `cookies.txt` in `DATA_DIR` o root | Percorso esplicito al file `cookies.txt` |
 | `YTFETCH_HOST` | `0.0.0.0` | Indirizzo di ascolto del server |
 | `YTFETCH_PORT` | `5000` | Porta HTTP del server |
@@ -107,7 +109,7 @@ Apri il browser su **`http://127.0.0.1:5000`** oppure usa l'indirizzo di rete lo
 ## Struttura del progetto
 
 - `app.py` — Applicazione web NiceGUI e API `/info`, `/download`
-- `config.py` — Gestione e persistenza delle impostazioni (`config.json`)
+- `config.py` — Gestione e persistenza delle impostazioni (`config.json`) e della cronologia (`history.json`)
 - `downloader.py` — Motore `yt-dlp` con progress hook, annullamento e supporto playlist
 - `folder_picker.py` — Selettore cartelle interattivo integrato nella UI
 - `Dockerfile`, `docker-compose.yml`, `.dockerignore`, `run-docker.ps1` — Configurazione Docker e rebuild con pulizia automatica

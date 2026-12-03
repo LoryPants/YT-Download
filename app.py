@@ -3,33 +3,57 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import mimetypes
 import os
+import secrets
+import shutil
 import socket
+import subprocess
+import sys
+import tempfile
 import threading
+import time
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from nicegui import app, ui
+from starlette.background import BackgroundTask
 
 from config import (
     AUDIO_FORMATS,
     AUDIO_QUALITIES,
+    DELIVERY_MODES,
     FILENAME_TEMPLATES,
+    HISTORY_MAX_ITEMS,
     LOSSLESS_FORMATS,
     PLAYER_CLIENTS,
     THUMBNAIL_SUPPORTED_FORMATS,
     DownloadSettings,
+    clear_history,
     cookies_file_exists,
+    load_history,
     load_settings,
     reset_settings,
+    save_history,
     save_settings,
 )
-from downloader import DownloadResult, download_audio, fetch_media_info, url_has_playlist_param
+from downloader import (
+    DownloadResult,
+    download_audio,
+    fetch_media_info,
+    prepare_client_artifact,
+    url_has_playlist_param,
+)
 from folder_picker import FolderPickerDialog
 
-DOWNLOAD_HISTORY: list[dict[str, Any]] = []
-HISTORY_MAX_ITEMS = 50
+DOWNLOAD_HISTORY: list[dict[str, Any]] = load_history()
+HISTORY_LOCK = threading.Lock()
+CLIENT_FILE_TTL_SECONDS = 1200  # 20 minutes
+PENDING_CLIENT_FILES: dict[str, dict[str, Any]] = {}
+CLIENT_FILES_LOCK = threading.Lock()
 
 
 def get_lan_ip() -> str:
@@ -44,19 +68,142 @@ def get_lan_ip() -> str:
         sock.close()
 
 
-def _open_folder_in_explorer(path: str) -> tuple[bool, str]:
-    """Open the given folder in the OS file explorer when running locally."""
-    if not path:
-        return False, "Nessuna cartella configurata."
-    normalized = os.path.normpath(path)
+def _is_interactive_windows_desktop() -> bool:
+    """Return True if the process is running on the visible Windows Default desktop."""
+    if os.name != "nt":
+        return False
     try:
-        os.makedirs(normalized, exist_ok=True)
-        if os.name == "nt":
-            os.startfile(normalized)  # type: ignore[attr-defined]
-            return True, f"Cartella aperta: {normalized}"
-        return False, f"Percorso cartella: {normalized}"
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        hdesk = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
+        if not hdesk:
+            return True
+        buf = ctypes.create_unicode_buffer(256)
+        needed = ctypes.c_uint()
+        # UOI_NAME = 2
+        if user32.GetUserObjectInformationW(hdesk, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed)):
+            return buf.value.strip().lower() == "default"
+    except Exception:
+        return True
+    return True
+
+
+def _open_folder_in_explorer(path: str) -> tuple[bool, str]:
+    """Open the given folder in Windows File Explorer when running in an interactive desktop."""
+    if not path or not str(path).strip():
+        return False, "Nessuna cartella configurata."
+    abs_path = os.path.abspath(os.path.normpath(path))
+    try:
+        os.makedirs(abs_path, exist_ok=True)
+        if os.name != "nt":
+            return False, f"Apertura Esplora File disponibile solo su Windows locale. Percorso: {abs_path}"
+        if not _is_interactive_windows_desktop():
+            return (
+                False,
+                "Server avviato in sessione isolata: avvia ytFetch dal tuo terminale o con start-ytfetch.bat per aprire Esplora File di Windows.",
+            )
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 1  # SW_SHOWNORMAL
+        try:
+            subprocess.Popen(
+                ["explorer.exe", abs_path],
+                startupinfo=si,
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+            )
+        except Exception:
+            os.startfile(abs_path)  # type: ignore[attr-defined]
+        return True, f"Cartella aperta: {abs_path}"
     except Exception as exc:
         return False, f"Impossibile aprire la cartella: {exc}"
+
+
+_NATIVE_PICKER_SCRIPT = (
+    "import sys, tkinter as tk; from tkinter import filedialog; "
+    "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); "
+    "p = filedialog.askdirectory(initialdir=sys.argv[1] if len(sys.argv) > 1 else '', "
+    "title='Seleziona cartella di destinazione'); "
+    "print(p or '', end=''); r.destroy()"
+)
+
+
+def _pick_folder_native_windows(initial_dir: str) -> tuple[str | None, str | None]:
+    """Open native Windows folder dialog via isolated tkinter subprocess."""
+    if os.name != "nt":
+        return None, "Selettore nativo disponibile solo su Windows locale."
+    if not _is_interactive_windows_desktop():
+        return (
+            None,
+            "Server avviato in sessione isolata: avvia ytFetch con start-ytfetch.bat per usare la finestra nativa di Windows.",
+        )
+    target_init = initial_dir if initial_dir and os.path.isdir(initial_dir) else os.path.expanduser("~")
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", _NATIVE_PICKER_SCRIPT, target_init],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or "").strip() or "Errore durante l'apertura della finestra Windows."
+            return None, err
+        selected = (proc.stdout or "").strip()
+        return (os.path.normpath(selected), None) if selected else (None, None)
+    except Exception as exc:
+        return None, f"Impossibile aprire la finestra di selezione Windows: {exc}"
+
+
+def _cleanup_temp_dir(path: str | None) -> None:
+    """Safely remove a temporary directory without touching permanent folders."""
+    if path and os.path.isdir(path):
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _cleanup_many_dirs(paths: list[str]) -> None:
+    """Remove multiple temporary directories."""
+    for path in paths:
+        _cleanup_temp_dir(path)
+
+
+def _cleanup_expired_client_files(force_all: bool = False) -> None:
+    """Purge expired (or all) temporary client-delivery tokens and temp folders."""
+    now = time.time()
+    dirs_to_remove: list[str] = []
+    with CLIENT_FILES_LOCK:
+        expired_tokens = [
+            tok
+            for tok, entry in PENDING_CLIENT_FILES.items()
+            if force_all or (now - float(entry.get("created_at", 0.0))) > CLIENT_FILE_TTL_SECONDS
+        ]
+        for tok in expired_tokens:
+            entry = PENDING_CLIENT_FILES.pop(tok, None)
+            if entry:
+                dirs_to_remove.extend(entry.get("temp_dirs") or [])
+    _cleanup_many_dirs(dirs_to_remove)
+
+
+def _register_client_artifact(
+    artifact_path: str,
+    filename: str,
+    temp_dirs: list[str] | None = None,
+) -> str:
+    """Register an audio/ZIP file for browser download via /api/file/{token}."""
+    _cleanup_expired_client_files()
+    token = secrets.token_urlsafe(24)
+    with CLIENT_FILES_LOCK:
+        PENDING_CLIENT_FILES[token] = {
+            "path": os.path.abspath(artifact_path),
+            "filename": filename,
+            "temp_dirs": [d for d in (temp_dirs or []) if d],
+            "created_at": time.time(),
+        }
+    return token
+
+
+@app.on_shutdown
+def _on_app_shutdown() -> None:
+    """Remove any temporary client download directories on server shutdown."""
+    _cleanup_expired_client_files(force_all=True)
 
 
 def _record_history(
@@ -67,28 +214,52 @@ def _record_history(
     is_playlist: bool = False,
     total_count: int = 1,
     error: str | None = None,
+    delivery_mode: str = "local",
+    download_token: str | None = None,
+    download_filename: str | None = None,
 ) -> None:
-    """Prepend a download entry to the in-memory session history."""
-    DOWNLOAD_HISTORY.insert(
-        0,
-        {
-            "title": title or "Senza titolo",
-            "format": audio_format.upper(),
-            "download_dir": download_dir,
-            "status": status,
-            "is_playlist": is_playlist,
-            "total_count": total_count,
-            "error": error,
-            "timestamp": datetime.now().strftime("%H:%M:%S"),
-        },
-    )
-    if len(DOWNLOAD_HISTORY) > HISTORY_MAX_ITEMS:
-        del DOWNLOAD_HISTORY[HISTORY_MAX_ITEMS:]
+    """Prepend a download entry and persist history to disk."""
+    entry = {
+        "title": title or "Senza titolo",
+        "format": audio_format.upper(),
+        "download_dir": download_dir,
+        "status": status,
+        "is_playlist": is_playlist,
+        "total_count": total_count,
+        "error": error,
+        "delivery_mode": delivery_mode,
+        "download_token": download_token,
+        "download_filename": download_filename,
+        "timestamp": datetime.now().strftime("%d/%m/%Y %H:%M"),
+    }
+    with HISTORY_LOCK:
+        DOWNLOAD_HISTORY.insert(0, entry)
+        if len(DOWNLOAD_HISTORY) > HISTORY_MAX_ITEMS:
+            del DOWNLOAD_HISTORY[HISTORY_MAX_ITEMS:]
+        save_history(DOWNLOAD_HISTORY)
 
 
 # ---------------------------------------------------------------------------
 # Backward-compatible REST endpoints for network/shortcut usage
 # ---------------------------------------------------------------------------
+
+
+@app.get("/api/file/{token}")
+async def api_serve_client_file(token: str):
+    """Serve a prepared audio file or playlist ZIP for client browser download."""
+    _cleanup_expired_client_files()
+    with CLIENT_FILES_LOCK:
+        entry = PENDING_CLIENT_FILES.get(token)
+
+    if not entry or not os.path.isfile(entry["path"]):
+        return JSONResponse({"error": "File non più disponibile o scaduto."}, status_code=404)
+
+    media_type = mimetypes.guess_type(entry["filename"])[0] or "application/octet-stream"
+    return FileResponse(
+        path=entry["path"],
+        filename=entry["filename"],
+        media_type=media_type,
+    )
 
 
 @app.get("/info")
@@ -110,8 +281,9 @@ async def api_download(
     url: str | None = None,
     folder: str | None = None,
     playlist: str | None = None,
-) -> JSONResponse:
-    """Download audio to disk using saved settings and optional query overrides."""
+    delivery: str | None = None,
+):
+    """Download audio locally and/or stream it directly to the requesting client."""
     if not url or not url.strip():
         return JSONResponse({"error": "No 'url' query parameter provided."}, status_code=400)
 
@@ -125,8 +297,47 @@ async def api_download(
         elif lowered in {"false", "0", "no", "off"}:
             settings.download_playlist = False
 
-    result = await asyncio.to_thread(download_audio, url.strip(), settings)
+    delivery_mode = (delivery or "").strip().lower()
+    if delivery_mode not in DELIVERY_MODES:
+        delivery_mode = settings.delivery_mode
+
+    dl_temp_dir: str | None = None
+    exec_settings = settings
+    if delivery_mode == "client":
+        dl_temp_dir = tempfile.mkdtemp(prefix="ytfetch_api_")
+        exec_settings = replace(settings, download_dir=dl_temp_dir, skip_existing=False)
+
+    result = await asyncio.to_thread(download_audio, url.strip(), exec_settings)
     if result.success:
+        if delivery_mode in ("client", "both"):
+            try:
+                artifact_path, filename, zip_temp_dir = await asyncio.to_thread(
+                    prepare_client_artifact,
+                    result.files,
+                    result.title,
+                )
+            except Exception as exc:
+                _cleanup_temp_dir(dl_temp_dir)
+                return JSONResponse({"error": str(exc)}, status_code=500)
+
+            cleanup_dirs = [d for d in (dl_temp_dir, zip_temp_dir) if d]
+            _record_history(
+                title=result.title,
+                audio_format=settings.audio_format,
+                download_dir="Dispositivo client" if delivery_mode == "client" else result.download_dir,
+                status="success",
+                is_playlist=result.is_playlist,
+                total_count=result.total_count,
+                delivery_mode=delivery_mode,
+            )
+            media_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+            return FileResponse(
+                path=artifact_path,
+                filename=filename,
+                media_type=media_type,
+                background=BackgroundTask(_cleanup_many_dirs, cleanup_dirs) if cleanup_dirs else None,
+            )
+
         _record_history(
             title=result.title,
             audio_format=settings.audio_format,
@@ -134,6 +345,7 @@ async def api_download(
             status="success",
             is_playlist=result.is_playlist,
             total_count=result.total_count,
+            delivery_mode="local",
         )
         return JSONResponse(
             {
@@ -148,12 +360,14 @@ async def api_download(
             status_code=200,
         )
 
+    _cleanup_temp_dir(dl_temp_dir)
     _record_history(
         title=result.title or url.strip(),
         audio_format=settings.audio_format,
-        download_dir=result.download_dir,
+        download_dir="Dispositivo client" if delivery_mode == "client" else result.download_dir,
         status="error",
         error=result.error,
+        delivery_mode=delivery_mode,
     )
     return JSONResponse({"error": result.error or "Failed to download the audio file."}, status_code=500)
 
@@ -198,7 +412,12 @@ def main_page() -> None:
         "track_total": 1,
         "postprocessor_name": "",
     }
-    runtime_state: dict[str, Any] = {"downloading": False}
+    runtime_state: dict[str, Any] = {
+        "downloading": False,
+        "last_saved_dir": state["download_dir"],
+        "last_download_token": None,
+        "last_download_filename": None,
+    }
 
     # References populated during UI construction
     ui_refs: dict[str, Any] = {}
@@ -228,11 +447,25 @@ def main_page() -> None:
         if "summary_badge" in ui_refs:
             ui_refs["summary_badge"].set_text(summary)
 
+        delivery_mode = str(state.get("delivery_mode", "local"))
+        if delivery_mode not in DELIVERY_MODES:
+            delivery_mode = "local"
+        uses_pc = delivery_mode in ("local", "both")
+
         folder = str(state.get("download_dir", ""))
         folder_short = os.path.basename(os.path.normpath(folder)) or folder
         if "header_folder_btn" in ui_refs:
             ui_refs["header_folder_btn"].set_text(folder_short)
             ui_refs["header_folder_btn"].tooltip(folder)
+            ui_refs["header_folder_btn"].set_visibility(uses_pc)
+
+        if "folder_card" in ui_refs:
+            ui_refs["folder_card"].set_visibility(uses_pc)
+        if "client_only_card" in ui_refs:
+            ui_refs["client_only_card"].set_visibility(not uses_pc)
+
+        if "delivery_toggle" in ui_refs and ui_refs["delivery_toggle"].value != delivery_mode:
+            ui_refs["delivery_toggle"].value = delivery_mode
 
         if "quality_select" in ui_refs:
             is_lossless = fmt in LOSSLESS_FORMATS
@@ -281,6 +514,14 @@ def main_page() -> None:
         )
         picker.open()
 
+    async def _open_native_folder_picker() -> None:
+        selected, err = await asyncio.to_thread(_pick_folder_native_windows, str(state.get("download_dir", "")))
+        if selected:
+            _apply_folder(selected)
+        elif err:
+            ui.notify(err, type="warning")
+            _open_folder_picker()
+
     def _render_recent_dirs() -> None:
         row = ui_refs.get("recent_dirs_row")
         if row is None:
@@ -306,14 +547,19 @@ def main_page() -> None:
         if container is None:
             return
         container.clear()
+        with HISTORY_LOCK:
+            history_snapshot = list(DOWNLOAD_HISTORY)
+        with CLIENT_FILES_LOCK:
+            active_tokens = set(PENDING_CLIENT_FILES.keys())
+
         with container:
-            if not DOWNLOAD_HISTORY:
+            if not history_snapshot:
                 with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-8 items-center text-center"):
                     ui.icon("history", color="grey").classes("text-4xl mb-2")
-                    ui.label("Nessun download nella sessione corrente.").classes("text-gray-400 text-sm")
+                    ui.label("Nessun download registrato.").classes("text-gray-400 text-sm")
                 return
 
-            for item in DOWNLOAD_HISTORY:
+            for item in history_snapshot:
                 status = item["status"]
                 if status == "success":
                     icon_name, icon_color = "check_circle", "positive"
@@ -336,10 +582,19 @@ def main_page() -> None:
                                 if item.get("error"):
                                     ui.label(item["error"]).classes("text-xs text-red-400 truncate w-full")
 
-                        ui.button(
-                            icon="folder_open",
-                            on_click=lambda p=item["download_dir"]: _notify_open_folder(p),
-                        ).props("flat round dense color=grey-4").tooltip("Apri cartella")
+                        with ui.row().classes("items-center gap-1 shrink-0"):
+                            tok = item.get("download_token")
+                            fname = item.get("download_filename")
+                            if tok and tok in active_tokens:
+                                ui.button(
+                                    icon="download",
+                                    on_click=lambda t=tok, f=fname: ui.download(f"/api/file/{t}", filename=f),
+                                ).props("flat round dense color=primary").tooltip("Scarica sul dispositivo")
+                            if item.get("delivery_mode", "local") != "client":
+                                ui.button(
+                                    icon="folder_open",
+                                    on_click=lambda p=item["download_dir"]: _notify_open_folder(p),
+                                ).props("flat round dense color=grey-4").tooltip("Apri cartella")
 
     def _notify_open_folder(path: str) -> None:
         ok, msg = _open_folder_in_explorer(path)
@@ -442,15 +697,46 @@ def main_page() -> None:
                                 on_click=lambda: tabs.set_value(tab_settings),
                             ).props("flat dense no-caps size=sm color=primary")
 
-                # 2. Destination Folder Card
-                with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-4 gap-3"):
-                    with ui.row().classes("w-full items-center justify-between"):
+                    # Runtime delivery mode selector
+                    with ui.row().classes("w-full items-center justify-between gap-2 pt-2 border-t border-gray-800 flex-wrap"):
+                        with ui.row().classes("items-center gap-2"):
+                            ui.icon("devices", color="primary").classes("text-lg")
+                            ui.label("Destinazione file:").classes("text-xs font-medium text-gray-300")
+
+                        def _on_delivery_mode_change(e: Any) -> None:
+                            new_mode = str(e.value or "local")
+                            if new_mode in DELIVERY_MODES and state.get("delivery_mode") != new_mode:
+                                state["delivery_mode"] = new_mode
+                                _persist_state()
+
+                        ui_refs["delivery_toggle"] = ui.toggle(
+                            {
+                                "local": "Sul PC",
+                                "client": "Su questo dispositivo",
+                                "both": "Entrambi",
+                            },
+                            value=state.get("delivery_mode", "local"),
+                            on_change=_on_delivery_mode_change,
+                        ).props("dense no-caps unelevated toggle-color=primary color=grey-9")
+
+                # 2. Destination Folder Card (visible for local / both)
+                folder_card = ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-4 gap-3")
+                ui_refs["folder_card"] = folder_card
+                with folder_card:
+                    with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
                         with ui.row().classes("items-center gap-2"):
                             ui.icon("folder_open", color="amber").classes("text-xl")
                             ui.label("Cartella di destinazione").classes("text-sm font-semibold text-gray-200")
-                        ui.button("Sfoglia...", icon="drive_folder_upload", on_click=_open_folder_picker).props(
-                            "unelevated dense size=sm color=secondary"
-                        )
+                        with ui.row().classes("items-center gap-2"):
+                            if os.name == "nt":
+                                ui.button(
+                                    "Finestra Windows",
+                                    icon="desktop_windows",
+                                    on_click=_open_native_folder_picker,
+                                ).props("outline dense size=sm color=amber").tooltip("Apri selettore cartelle nativo di Windows")
+                            ui.button("Sfoglia...", icon="drive_folder_upload", on_click=_open_folder_picker).props(
+                                "unelevated dense size=sm color=secondary"
+                            )
 
                     with ui.row().classes("w-full items-center gap-2 no-wrap"):
                         folder_input = (
@@ -463,11 +749,31 @@ def main_page() -> None:
                         folder_input.on("blur", lambda: _apply_folder(folder_input.value) if folder_input.value != state["download_dir"] else None)
 
                         ui.button(
+                            icon="content_copy",
+                            on_click=lambda: (
+                                ui.clipboard.write(state["download_dir"]),
+                                ui.notify("Percorso copiato negli appunti", type="info"),
+                            ),
+                        ).props("outline dense color=grey-4").tooltip("Copia percorso")
+
+                        ui.button(
                             icon="open_in_new",
                             on_click=lambda: _notify_open_folder(state["download_dir"]),
                         ).props("outline dense color=grey-4").tooltip("Apri in Esplora File")
 
                     ui_refs["recent_dirs_row"] = ui.row().classes("w-full flex-wrap items-center gap-1.5")
+
+                client_only_card = ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-4")
+                ui_refs["client_only_card"] = client_only_card
+                client_only_card.set_visibility(False)
+                with client_only_card:
+                    with ui.row().classes("w-full items-center gap-3"):
+                        ui.icon("cloud_download", color="primary").classes("text-2xl shrink-0")
+                        with ui.column().classes("gap-0.5"):
+                            ui.label("Invio diretto al dispositivo attivo").classes("text-sm font-semibold text-white")
+                            ui.label(
+                                "Il brano (o l'archivio ZIP per le playlist) verrà scaricato direttamente dal browser senza salvarlo nella cartella Musica del PC."
+                            ).classes("text-xs text-gray-400")
 
                 # 3. Preview Card (hidden until fetched)
                 preview_card = ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-4 gap-3")
@@ -533,11 +839,25 @@ def main_page() -> None:
                             with ui.column().classes("gap-0.5 min-w-0 flex-1"):
                                 result_heading = ui.label("").classes("text-sm font-semibold text-white")
                                 result_detail = ui.label("").classes("text-xs text-gray-400 break-all")
-                        result_open_btn = ui.button(
-                            "Apri cartella",
-                            icon="folder_open",
-                            on_click=lambda: _notify_open_folder(state["download_dir"]),
-                        ).props("unelevated dense color=positive text-color=black")
+                        with ui.row().classes("items-center gap-2"):
+                            result_download_btn = ui.button(
+                                "Scarica sul dispositivo",
+                                icon="download",
+                                on_click=lambda: (
+                                    ui.download(
+                                        f"/api/file/{runtime_state['last_download_token']}",
+                                        filename=runtime_state.get("last_download_filename"),
+                                    )
+                                    if runtime_state.get("last_download_token")
+                                    else None
+                                ),
+                            ).props("unelevated dense color=primary")
+                            result_download_btn.set_visibility(False)
+                            result_open_btn = ui.button(
+                                "Apri cartella",
+                                icon="folder_open",
+                                on_click=lambda: _notify_open_folder(runtime_state.get("last_saved_dir") or state["download_dir"]),
+                            ).props("unelevated dense color=positive text-color=black")
 
             # ===============================================================
             # TAB 2: IMPOSTAZIONI AVANZATE
@@ -571,6 +891,13 @@ def main_page() -> None:
                         ui_refs["lossless_hint"] = ui.label(
                             "I formati lossless (FLAC/WAV) mantengono la massima qualità senza bitrate fisso."
                         ).classes("text-xs text-amber-400")
+
+                        ui.select(
+                            DELIVERY_MODES,
+                            label="Modalità consegna file",
+                        ).bind_value(state, "delivery_mode").on(
+                            "update:model-value", lambda _: _persist_state()
+                        ).props("outlined dense dark").classes("w-full")
 
                     # Card B: Playlist & Mix
                     with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-5 gap-3"):
@@ -723,10 +1050,12 @@ def main_page() -> None:
             # ===============================================================
             with ui.tab_panel(tab_history).classes("p-0 gap-3 flex flex-col"):
                 with ui.row().classes("w-full items-center justify-between"):
-                    ui.label("Download della sessione corrente").classes("text-sm font-semibold text-gray-300")
+                    ui.label("Cronologia download").classes("text-sm font-semibold text-gray-300")
 
                     def _clear_history() -> None:
-                        DOWNLOAD_HISTORY.clear()
+                        with HISTORY_LOCK:
+                            DOWNLOAD_HISTORY.clear()
+                            clear_history()
                         _render_history()
                         ui.notify("Cronologia svuotata.", type="info")
 
@@ -835,10 +1164,19 @@ def main_page() -> None:
             ui.notify("Incolla prima un URL YouTube.", type="warning")
             return
 
-        _persist_state(add_recent=True)
         settings_obj = _current_settings_obj()
+        delivery_mode = settings_obj.delivery_mode
+        _persist_state(add_recent=(delivery_mode in ("local", "both")))
+
+        dl_temp_dir: str | None = None
+        exec_settings = settings_obj
+        if delivery_mode == "client":
+            dl_temp_dir = tempfile.mkdtemp(prefix="ytfetch_dl_")
+            exec_settings = replace(settings_obj, download_dir=dl_temp_dir, skip_existing=False)
 
         runtime_state["downloading"] = True
+        runtime_state["last_download_token"] = None
+        runtime_state["last_download_filename"] = None
         cancel_event.clear()
         download_btn.disable()
         preview_btn.disable()
@@ -867,7 +1205,7 @@ def main_page() -> None:
 
         # Fetch quick preview in background before/during download so UI shows thumbnail
         try:
-            info = await asyncio.to_thread(fetch_media_info, url, settings_obj)
+            info = await asyncio.to_thread(fetch_media_info, url, exec_settings)
             _render_preview(info)
         except Exception:
             pass
@@ -875,7 +1213,7 @@ def main_page() -> None:
         result: DownloadResult = await asyncio.to_thread(
             download_audio,
             url,
-            settings_obj,
+            exec_settings,
             _on_progress_callback,
             cancel_event,
         )
@@ -889,47 +1227,111 @@ def main_page() -> None:
 
         result_banner.set_visibility(True)
         if result.success:
-            result_icon.props("name=check_circle color=positive")
-            if result.is_playlist:
-                result_heading.set_text(f"Playlist completata: {result.title} ({result.total_count} brani)")
+            client_token: str | None = None
+            client_filename: str | None = None
+            artifact_error: str | None = None
+
+            if delivery_mode in ("client", "both"):
+                try:
+                    artifact_path, filename, zip_temp_dir = await asyncio.to_thread(
+                        prepare_client_artifact,
+                        result.files,
+                        result.title,
+                    )
+                    temp_dirs = [d for d in (dl_temp_dir, zip_temp_dir) if d]
+                    client_token = _register_client_artifact(artifact_path, filename, temp_dirs)
+                    client_filename = filename
+                    runtime_state["last_download_token"] = client_token
+                    runtime_state["last_download_filename"] = client_filename
+                    ui.download(f"/api/file/{client_token}", filename=client_filename)
+                except Exception as exc:
+                    artifact_error = str(exc)
+                    _cleanup_temp_dir(dl_temp_dir)
+
+            if artifact_error:
+                result_icon.props("name=error color=negative")
+                result_heading.set_text("Errore nella preparazione del file per il dispositivo")
+                result_detail.set_text(artifact_error)
+                result_download_btn.set_visibility(False)
+                result_open_btn.set_visibility(delivery_mode in ("local", "both"))
+                _record_history(
+                    title=result.title or url,
+                    audio_format=settings_obj.audio_format,
+                    download_dir="Dispositivo client" if delivery_mode == "client" else result.download_dir,
+                    status="error",
+                    error=artifact_error,
+                    delivery_mode=delivery_mode,
+                )
+                ui.notify("Errore durante l'invio al dispositivo.", type="negative")
             else:
-                result_heading.set_text(f"Scaricato: {result.title}")
-            detail_path = result.files[0] if len(result.files) == 1 else result.download_dir
-            result_detail.set_text(f"Salvato in: {detail_path}")
-            result_open_btn.set_visibility(True)
-            _record_history(
-                title=result.title,
-                audio_format=settings_obj.audio_format,
-                download_dir=result.download_dir,
-                status="success",
-                is_playlist=result.is_playlist,
-                total_count=result.total_count,
-            )
-            ui.notify("Download completato!", type="positive")
+                result_icon.props("name=check_circle color=positive")
+                if result.is_playlist:
+                    result_heading.set_text(f"Playlist completata: {result.title} ({result.total_count} brani)")
+                else:
+                    result_heading.set_text(f"Scaricato: {result.title}")
+
+                if delivery_mode == "client":
+                    result_detail.set_text(f"Inviato al dispositivo: {client_filename}")
+                elif delivery_mode == "both":
+                    detail_path = result.files[0] if len(result.files) == 1 else result.download_dir
+                    runtime_state["last_saved_dir"] = (
+                        os.path.dirname(result.files[0]) if result.files else result.download_dir
+                    )
+                    result_detail.set_text(f"Salvato in: {detail_path} · Inviato: {client_filename}")
+                else:
+                    detail_path = result.files[0] if len(result.files) == 1 else result.download_dir
+                    runtime_state["last_saved_dir"] = (
+                        os.path.dirname(result.files[0]) if result.files else result.download_dir
+                    )
+                    result_detail.set_text(f"Salvato in: {detail_path}")
+
+                result_download_btn.set_visibility(bool(client_token))
+                result_open_btn.set_visibility(delivery_mode in ("local", "both"))
+                _record_history(
+                    title=result.title,
+                    audio_format=settings_obj.audio_format,
+                    download_dir="Dispositivo client" if delivery_mode == "client" else result.download_dir,
+                    status="success",
+                    is_playlist=result.is_playlist,
+                    total_count=result.total_count,
+                    delivery_mode=delivery_mode,
+                    download_token=client_token,
+                    download_filename=client_filename,
+                )
+                ui.notify(
+                    "Download inviato al dispositivo!" if delivery_mode == "client" else "Download completato!",
+                    type="positive",
+                )
         elif result.cancelled:
+            _cleanup_temp_dir(dl_temp_dir)
             result_icon.props("name=cancel color=warning")
             result_heading.set_text("Download annullato")
             result_detail.set_text(result.error or "Operazione interrotta dall'utente.")
+            result_download_btn.set_visibility(False)
             result_open_btn.set_visibility(False)
             _record_history(
                 title=result.title or url,
                 audio_format=settings_obj.audio_format,
-                download_dir=result.download_dir,
+                download_dir="Dispositivo client" if delivery_mode == "client" else result.download_dir,
                 status="cancelled",
                 error=result.error,
+                delivery_mode=delivery_mode,
             )
             ui.notify("Download annullato.", type="warning")
         else:
+            _cleanup_temp_dir(dl_temp_dir)
             result_icon.props("name=error color=negative")
             result_heading.set_text("Errore durante il download")
             result_detail.set_text(result.error or "Errore sconosciuto.")
+            result_download_btn.set_visibility(False)
             result_open_btn.set_visibility(False)
             _record_history(
                 title=result.title or url,
                 audio_format=settings_obj.audio_format,
-                download_dir=result.download_dir,
+                download_dir="Dispositivo client" if delivery_mode == "client" else result.download_dir,
                 status="error",
                 error=result.error,
+                delivery_mode=delivery_mode,
             )
             ui.notify("Errore durante il download.", type="negative")
 

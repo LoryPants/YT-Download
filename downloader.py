@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import threading
+import zipfile
 from dataclasses import dataclass, field
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
@@ -402,13 +404,30 @@ def download_audio(
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info_dict = ydl.extract_info(url, download=True)
 
-            # Fallback for single-track files skipped due to nooverwrites
-            if not completed_files and isinstance(info_dict, dict) and not is_playlist:
-                prepared = ydl.prepare_filename(info_dict)
-                base, _ = os.path.splitext(prepared)
-                candidate = f"{base}.{settings.audio_format}"
-                if os.path.exists(candidate):
-                    completed_files.append(candidate)
+            # Fallback for tracks skipped due to nooverwrites
+            if isinstance(info_dict, dict):
+                entries = info_dict.get("entries")
+                if is_playlist and isinstance(entries, list):
+                    for entry in entries:
+                        if not isinstance(entry, dict):
+                            continue
+                        try:
+                            prepared = ydl.prepare_filename(entry)
+                        except Exception:
+                            continue
+                        base, _ = os.path.splitext(prepared)
+                        candidate = f"{base}.{settings.audio_format}"
+                        if os.path.exists(candidate):
+                            norm_key = os.path.normcase(os.path.abspath(candidate))
+                            if norm_key not in seen_files:
+                                seen_files.add(norm_key)
+                                completed_files.append(candidate)
+                elif not completed_files and not is_playlist:
+                    prepared = ydl.prepare_filename(info_dict)
+                    base, _ = os.path.splitext(prepared)
+                    candidate = f"{base}.{settings.audio_format}"
+                    if os.path.exists(candidate):
+                        completed_files.append(candidate)
 
             final_title = (
                 (info_dict.get("title") if isinstance(info_dict, dict) else None)
@@ -471,3 +490,56 @@ def download_audio(
             total_count=len(completed_files),
             error=str(exc),
         )
+
+
+_INVALID_FILENAME_CHARS = set('<>:"/\\|?*')
+
+
+def sanitize_download_name(name: str, fallback: str = "ytfetch_audio") -> str:
+    """Sanitize a media/playlist title for safe HTTP Content-Disposition filenames."""
+    cleaned = "".join(
+        "_" if (ch in _INVALID_FILENAME_CHARS or ord(ch) < 32) else ch
+        for ch in (name or "").strip()
+    )
+    cleaned = " ".join(cleaned.split()).strip(" .")
+    if not cleaned:
+        return fallback
+    return cleaned[:120]
+
+
+def prepare_client_artifact(
+    files: list[str],
+    title: str,
+    temp_dir: str | None = None,
+) -> tuple[str, str, str | None]:
+    """Return (artifact_path, download_filename, created_temp_dir) for browser delivery.
+
+    Single files are served directly without re-packaging; multiple files (playlists)
+    are bundled into an uncompressed ZIP archive inside a temporary directory.
+    """
+    existing = [os.path.abspath(f) for f in files if isinstance(f, str) and f and os.path.isfile(f)]
+    if not existing:
+        raise FileNotFoundError("Nessun file audio disponibile per l'invio al dispositivo.")
+
+    if len(existing) == 1:
+        single_path = existing[0]
+        return single_path, os.path.basename(single_path), None
+
+    created_temp_dir = temp_dir or tempfile.mkdtemp(prefix="ytfetch_zip_")
+    os.makedirs(created_temp_dir, exist_ok=True)
+    zip_name = f"{sanitize_download_name(title, fallback='ytfetch_playlist')}.zip"
+    zip_path = os.path.join(created_temp_dir, zip_name)
+
+    used_names: set[str] = set()
+    with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_STORED) as zf:
+        for file_path in existing:
+            arcname = os.path.basename(file_path)
+            stem, ext = os.path.splitext(arcname)
+            counter = 1
+            while arcname.casefold() in used_names:
+                arcname = f"{stem} ({counter}){ext}"
+                counter += 1
+            used_names.add(arcname.casefold())
+            zf.write(file_path, arcname=arcname)
+
+    return zip_path, zip_name, created_temp_dir

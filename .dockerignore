@@ -4,6 +4,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 config.json
+history.json
 cookies.txt
 tests/
 backup.txt

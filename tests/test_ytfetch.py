@@ -5,8 +5,10 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
+import app as ytf_app
 import config
 import downloader
 import folder_picker
@@ -65,6 +67,52 @@ class TestConfig(unittest.TestCase):
         with patch.dict(os.environ, {"YTFETCH_DOWNLOAD_DIR": "/downloads", "YTFETCH_COOKIES_PATH": "/data/cookies.txt"}):
             self.assertEqual(config.get_default_download_dir(), os.path.normpath("/downloads"))
             self.assertEqual(config.resolve_cookies_path(), os.path.normpath("/data/cookies.txt"))
+
+    def test_delivery_mode_validation_and_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "config.json")
+            settings = config.DownloadSettings(delivery_mode="client")
+            config.save_settings(settings, cfg_path)
+            loaded = config.load_settings(cfg_path)
+            self.assertEqual(loaded.delivery_mode, "client")
+
+            invalid = config.DownloadSettings.from_dict({"delivery_mode": "invalid_mode"})
+            self.assertEqual(invalid.delivery_mode, "local")
+
+    def test_history_persistence_and_clear(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hist_path = os.path.join(tmpdir, "history.json")
+            self.assertEqual(config.load_history(hist_path), [])
+
+            entries = [
+                {
+                    "title": f"Song {i}",
+                    "format": "MP3",
+                    "download_dir": tmpdir,
+                    "status": "success",
+                    "download_token": f"tok-{i}",
+                    "download_filename": f"song-{i}.mp3",
+                    "timestamp": "03/12/2026 23:00",
+                }
+                for i in range(5)
+            ]
+            config.save_history(entries, hist_path, max_items=3)
+            # In-memory entries remain untouched
+            self.assertIn("download_token", entries[0])
+
+            loaded = config.load_history(hist_path)
+            self.assertEqual(len(loaded), 3)
+            self.assertEqual(loaded[0]["title"], "Song 0")
+            self.assertNotIn("download_token", loaded[0])
+            self.assertNotIn("download_filename", loaded[0])
+
+            # Corrupt JSON falls back cleanly
+            with open(hist_path, "w", encoding="utf-8") as fh:
+                fh.write("{not valid json")
+            self.assertEqual(config.load_history(hist_path), [])
+
+            config.clear_history(hist_path)
+            self.assertEqual(config.load_history(hist_path), [])
 
 
 class TestDownloader(unittest.TestCase):
@@ -179,6 +227,91 @@ class TestFolderPickerHelpers(unittest.TestCase):
             self.assertTrue(len(crumbs) >= 2)
             self.assertEqual(crumbs[-1][0], "My Music")
             self.assertEqual(os.path.normcase(crumbs[-1][1]), os.path.normcase(created))
+
+
+class TestAppExplorerHelpers(unittest.TestCase):
+    """Tests for Windows Explorer and desktop detection helpers in app.py."""
+
+    def test_empty_path_rejected(self) -> None:
+        ok, msg = ytf_app._open_folder_in_explorer("")
+        self.assertFalse(ok)
+        self.assertIn("Nessuna cartella", msg)
+
+    def test_isolated_desktop_returns_helpful_message(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch.object(ytf_app.os, "name", "nt"), patch.object(
+                ytf_app, "_is_interactive_windows_desktop", return_value=False
+            ):
+                ok, msg = ytf_app._open_folder_in_explorer(tmpdir)
+            self.assertFalse(ok)
+            self.assertIn("start-ytfetch.bat", msg)
+
+    def test_interactive_desktop_launches_explorer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with (
+                patch.object(ytf_app.os, "name", "nt"),
+                patch.object(ytf_app, "_is_interactive_windows_desktop", return_value=True),
+                patch.object(ytf_app.subprocess, "Popen") as mock_popen,
+            ):
+                ok, msg = ytf_app._open_folder_in_explorer(tmpdir)
+            self.assertTrue(ok)
+            expected = os.path.abspath(os.path.normpath(tmpdir))
+            self.assertIn(expected, msg)
+            mock_popen.assert_called_once()
+            self.assertEqual(mock_popen.call_args[0][0], ["explorer.exe", expected])
+
+
+class TestClientDeliveryHelpers(unittest.TestCase):
+    """Tests for client file packaging and temporary artifact cleanup."""
+
+    def test_prepare_client_artifact_single_and_zip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            file_one = os.path.join(tmpdir, "track1.mp3")
+            with open(file_one, "wb") as fh:
+                fh.write(b"audio1")
+
+            artifact_path, filename, zip_temp = downloader.prepare_client_artifact([file_one], "Track 1")
+            self.assertEqual(artifact_path, os.path.abspath(file_one))
+            self.assertEqual(filename, "track1.mp3")
+            self.assertIsNone(zip_temp)
+
+            sub_dir = os.path.join(tmpdir, "sub")
+            os.makedirs(sub_dir, exist_ok=True)
+            file_dup = os.path.join(sub_dir, "track1.mp3")
+            with open(file_dup, "wb") as fh:
+                fh.write(b"audio2")
+
+            zip_path, zip_name, created_temp = downloader.prepare_client_artifact(
+                [file_one, file_dup],
+                "My: Playlist?",
+                temp_dir=os.path.join(tmpdir, "outzip"),
+            )
+            self.assertIsNotNone(created_temp)
+            self.assertTrue(os.path.isfile(zip_path))
+            self.assertEqual(zip_name, "My_ Playlist_.zip")
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                names = zf.namelist()
+                self.assertEqual(len(names), 2)
+                self.assertIn("track1.mp3", names)
+                self.assertIn("track1 (1).mp3", names)
+
+    def test_register_and_cleanup_expired_client_files(self) -> None:
+        with tempfile.TemporaryDirectory() as perm_dir:
+            perm_file = os.path.join(perm_dir, "keep.mp3")
+            with open(perm_file, "wb") as fh:
+                fh.write(b"keep")
+            temp_dl_dir = tempfile.mkdtemp(prefix="ytfetch_test_dl_")
+            temp_file = os.path.join(temp_dl_dir, "temp.mp3")
+            with open(temp_file, "wb") as fh:
+                fh.write(b"temp")
+
+            tok = ytf_app._register_client_artifact(temp_file, "temp.mp3", [temp_dl_dir])
+            with ytf_app.CLIENT_FILES_LOCK:
+                ytf_app.PENDING_CLIENT_FILES[tok]["created_at"] -= ytf_app.CLIENT_FILE_TTL_SECONDS + 10
+
+            ytf_app._cleanup_expired_client_files()
+            self.assertFalse(os.path.exists(temp_dl_dir))
+            self.assertTrue(os.path.isfile(perm_file))
 
 
 if __name__ == "__main__":

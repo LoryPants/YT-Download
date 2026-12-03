@@ -1,4 +1,5 @@
 config.json
+history.json
 cookies.txt
 .env
 __pycache__/

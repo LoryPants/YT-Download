@@ -10,6 +10,8 @@ from typing import Any
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.normpath(os.environ.get("YTFETCH_DATA_DIR", "").strip() or BASE_DIR)
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+HISTORY_PATH = os.path.join(DATA_DIR, "history.json")
+HISTORY_MAX_ITEMS = 100
 COOKIES_PATH = os.path.join(BASE_DIR, "cookies.txt")
 
 AUDIO_FORMATS: dict[str, str] = {
@@ -45,6 +47,12 @@ PLAYER_CLIENTS: dict[str, str] = {
     "web": "Web",
 }
 
+DELIVERY_MODES: dict[str, str] = {
+    "local": "Salva su questo PC",
+    "client": "Invia al dispositivo (Browser)",
+    "both": "Salva su PC e invia al dispositivo",
+}
+
 
 def get_default_download_dir() -> str:
     """Return the default download folder, honoring YTFETCH_DOWNLOAD_DIR if set."""
@@ -76,6 +84,7 @@ class DownloadSettings:
     player_client: str = "android_ios"
     http_chunk_size_mb: int = 5
     retries: int = 15
+    delivery_mode: str = "local"
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize settings to a JSON-compatible dictionary."""
@@ -111,6 +120,10 @@ class DownloadSettings:
 
         filename_template = str(data.get("filename_template") or "").strip() or defaults.filename_template
 
+        delivery_mode = str(data.get("delivery_mode", defaults.delivery_mode)).lower()
+        if delivery_mode not in DELIVERY_MODES:
+            delivery_mode = defaults.delivery_mode
+
         def _as_int(key: str, default: int, minimum: int = 0) -> int:
             try:
                 val = int(data.get(key, default))
@@ -136,6 +149,7 @@ class DownloadSettings:
             player_client=player_client,
             http_chunk_size_mb=_as_int("http_chunk_size_mb", defaults.http_chunk_size_mb, 0),
             retries=_as_int("retries", defaults.retries, 1),
+            delivery_mode=delivery_mode,
         )
 
         # Deduplicate recent_dirs while preserving order
@@ -220,3 +234,54 @@ def reset_settings(path: str = CONFIG_PATH) -> DownloadSettings:
     settings.add_recent_dir(settings.download_dir)
     save_settings(settings, path)
     return settings
+
+
+_EPHEMERAL_HISTORY_KEYS = ("download_token", "download_filename")
+
+
+def load_history(path: str = HISTORY_PATH, max_items: int = HISTORY_MAX_ITEMS) -> list[dict[str, Any]]:
+    """Load persisted download history from JSON, returning an empty list if missing or invalid."""
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return []
+
+    if not isinstance(raw, list):
+        return []
+
+    items: list[dict[str, Any]] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        cleaned = {k: v for k, v in entry.items() if k not in _EPHEMERAL_HISTORY_KEYS}
+        items.append(cleaned)
+        if len(items) >= max_items:
+            break
+    return items
+
+
+def save_history(
+    entries: list[dict[str, Any]],
+    path: str = HISTORY_PATH,
+    max_items: int = HISTORY_MAX_ITEMS,
+) -> None:
+    """Persist download history to JSON, stripping ephemeral session tokens."""
+    directory = os.path.dirname(os.path.abspath(path))
+    if directory and not os.path.exists(directory):
+        os.makedirs(directory, exist_ok=True)
+
+    serializable = [
+        {k: v for k, v in entry.items() if k not in _EPHEMERAL_HISTORY_KEYS}
+        for entry in entries[:max_items]
+        if isinstance(entry, dict)
+    ]
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(serializable, fh, indent=2, ensure_ascii=False)
+
+
+def clear_history(path: str = HISTORY_PATH) -> None:
+    """Clear persisted download history on disk."""
+    save_history([], path=path)
