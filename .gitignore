@@ -1,0 +1,13 @@
+config.json
+cookies.txt
+.env
+__pycache__/
+*.py[cod]
+*$py.class
+downloads/
+docker-data/
+*.log
+backup.txt
+sorgente.txt
+ytdlp_help.txt
+templates/

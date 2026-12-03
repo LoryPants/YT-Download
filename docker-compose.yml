@@ -1,0 +1,17 @@
+services:
+  ytfetch:
+    build: .
+    image: ytfetch:latest
+    container_name: ytfetch
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
+    volumes:
+      # Cartella locale dove verranno salvati i brani (puoi cambiarla es. C:\Users\<TUO_UTENTE>\Music:/downloads)
+      - ./downloads:/downloads
+      # Persistenza di config.json e dell'eventuale file cookies.txt
+      - ./docker-data:/data
+    environment:
+      - YTFETCH_DOWNLOAD_DIR=/downloads
+      - YTFETCH_DATA_DIR=/data
+      - TZ=Europe/Rome

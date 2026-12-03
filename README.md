@@ -1,0 +1,120 @@
+# ytFetch
+
+**ytFetch** è un'applicazione web moderna in **100% Python** (basata su **NiceGUI** e **yt-dlp**) per scaricare audio da YouTube e YouTube Music in modo rapido, ordinato e personalizzabile, accessibile sia dal browser del PC che da smartphone sulla stessa rete locale.
+
+## Funzionalità principali
+
+- **Interfaccia moderna Dark-Mode**: UI reattiva in Python con anteprima del brano o della playlist, controlli rapidi e finestra informativa per l'accesso da rete locale.
+- **Selezione dinamica della cartella**: esplora dischi e cartelle direttamente dal browser, usa le scorciatoie rapide (*Musica*, *Download*, *Desktop*, *Home*), passa con un click tra le **cartelle recenti** e crea nuove sottocartelle al volo.
+- **Progresso live e Cronologia**: barra di avanzamento in tempo reale con velocità, ETA, contatore brani nelle playlist, tasto **Annulla** e cronologia dei download della sessione.
+- **Impostazioni Avanzate** (salvate automaticamente in `config.json`):
+  - **Audio & Formato**: scelta tra `MP3`, `M4A (AAC)`, `Opus`, `FLAC (Lossless)` e `WAV`, con selezione del bitrate (`128`, `192`, `256`, `320 kbps` o *Migliore disponibile*).
+  - **Playlist & Mix**: modalità *Brano singolo* oppure *Intera Playlist / Mix*, con creazione automatica di una sottocartella dedicata e limite massimo di brani scaricabili.
+  - **Metadati & Copertina**: incorporamento dei tag ID3/metadati, copertina album e ritaglio automatico in formato quadrato `1:1`.
+  - **File & Rete (`yt-dlp`)**: preset e template personalizzati per il nome file, salto dei file già scaricati, nomi file solo ASCII, supporto a `cookies.txt`, selezione *YouTube Player Client*, chunk anti-throttling e retry configurabili.
+- **API REST integrate**: endpoint `GET /info` e `GET /download` compatibili con scorciatoie da smartphone e automazioni.
+
+---
+
+## Get Started
+
+Puoi avviare **ytFetch** tramite **Docker** (consigliato per avere già `ffmpeg` e tutte le dipendenze isolate) oppure direttamente con **Python** in locale.
+
+### Opzione 1: Avvio rapido con Docker (Consigliato)
+
+#### Prerequisiti
+- [Docker Desktop](https://www.docker.com/products/docker-desktop/) avviato.
+
+#### 1. Avvia con lo script automatico (evita accumulo su disco)
+Nella cartella del progetto esegui:
+
+```powershell
+.\run-docker.ps1
+```
+
+Lo script ricostruisce l'immagine `ytfetch:latest`, ricrea il container e rimuove automaticamente le vecchie immagini rimaste inutilizzate.  
+Per pulire anche tutta la cache di build Docker:
+
+```powershell
+.\run-docker.ps1 -CleanBuildCache
+```
+
+*(In alternativa puoi usare direttamente `docker compose up -d --build`.)*
+
+#### 2. Apri l'interfaccia
+Una volta avviato, apri il browser su:
+- **Locale (PC):** `http://127.0.0.1:5000`
+- **Da smartphone (stessa Wi-Fi):** clicca sull'icona Wi-Fi nell'header dell'app per leggere l'URL di rete (es. `http://192.168.x.x:5000`).
+
+#### Personalizzare la cartella Musica e i cookies su Docker
+In `docker-compose.yml` i volumi predefiniti sono:
+- `./downloads:/downloads` — cartella in cui vengono salvati i brani (puoi sostituirla, ad esempio, con `C:\Users\<TUO_UTENTE>\Music:/downloads`).
+- `./docker-data:/data` — conserva `config.json` tra un riavvio e l'altro. Per usare `cookies.txt` nel container, copia il file in `./docker-data/cookies.txt` e attiva l'opzione nelle *Impostazioni Avanzate*.
+
+---
+
+### Opzione 2: Avvio locale con Python
+
+#### Prerequisiti
+- **Python 3.11+**
+- **FFmpeg** installato e disponibile nel `PATH` di sistema
+
+#### 1. Installa le dipendenze
+```powershell
+pip install -r requirements.txt
+```
+
+#### 2. Avvia l'applicazione
+```powershell
+python app.py
+```
+
+*(Su Windows, se `python` punta allo stub di Microsoft Store, usa il percorso completo del tuo interprete Python 3.11.)*
+
+#### 3. Apri l'interfaccia
+Apri il browser su **`http://127.0.0.1:5000`** oppure usa l'indirizzo di rete locale stampato nel terminale all'avvio.
+
+---
+
+## API per scorciatoie e automazioni
+
+- **Metadati (JSON):**
+  ```text
+  GET http://<HOST>:5000/info?url=<URL_YOUTUBE>
+  ```
+- **Download immediato (JSON):**
+  ```text
+  GET http://<HOST>:5000/download?url=<URL_YOUTUBE>
+  ```
+  Parametri query opzionali per `/download`:
+  - `folder`: sovrascrive temporaneamente la cartella di destinazione.
+  - `playlist`: `true` oppure `false` per forzare la modalità playlist o brano singolo.
+
+---
+
+## Variabili d'ambiente
+
+| Variabile | Default | Descrizione |
+| :--- | :--- | :--- |
+| `YTFETCH_DOWNLOAD_DIR` | Cartella Musica locale (`/downloads` in Docker) | Cartella predefinita dei download |
+| `YTFETCH_DATA_DIR` | Directory del progetto (`/data` in Docker) | Directory in cui salvare `config.json` |
+| `YTFETCH_COOKIES_PATH` | `cookies.txt` in `DATA_DIR` o root | Percorso esplicito al file `cookies.txt` |
+| `YTFETCH_HOST` | `0.0.0.0` | Indirizzo di ascolto del server |
+| `YTFETCH_PORT` | `5000` | Porta HTTP del server |
+
+---
+
+## Struttura del progetto
+
+- `app.py` — Applicazione web NiceGUI e API `/info`, `/download`
+- `config.py` — Gestione e persistenza delle impostazioni (`config.json`)
+- `downloader.py` — Motore `yt-dlp` con progress hook, annullamento e supporto playlist
+- `folder_picker.py` — Selettore cartelle interattivo integrato nella UI
+- `Dockerfile`, `docker-compose.yml`, `.dockerignore`, `run-docker.ps1` — Configurazione Docker e rebuild con pulizia automatica
+- `tests/test_ytfetch.py` — Suite di unit test
+
+## Test
+
+```powershell
+python -B -m unittest discover -s tests -v
+```
