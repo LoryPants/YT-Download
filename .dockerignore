@@ -5,6 +5,7 @@ __pycache__/
 *$py.class
 config.json
 history.json
+player_state.json
 cookies.txt
 tests/
 backup.txt

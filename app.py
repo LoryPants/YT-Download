@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import json
 import mimetypes
 import os
+import random
 import secrets
 import shutil
 import socket
@@ -19,7 +21,7 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from nicegui import Client, app, ui
 from starlette.background import BackgroundTask
 
@@ -36,9 +38,11 @@ from config import (
     clear_history,
     cookies_file_exists,
     load_history,
+    load_player_state,
     load_settings,
     reset_settings,
     save_history,
+    save_player_state,
     save_settings,
 )
 from downloader import (
@@ -49,12 +53,21 @@ from downloader import (
     url_has_playlist_param,
 )
 from folder_picker import FolderPickerDialog
+from player import (
+    AudioTrack,
+    extract_track_artwork,
+    filter_tracks,
+    scan_audio_folder,
+    sort_tracks,
+)
 
 DOWNLOAD_HISTORY: list[dict[str, Any]] = load_history()
 HISTORY_LOCK = threading.Lock()
 CLIENT_FILE_TTL_SECONDS = 1200  # 20 minutes
 PENDING_CLIENT_FILES: dict[str, dict[str, Any]] = {}
 CLIENT_FILES_LOCK = threading.Lock()
+PLAYER_TRACK_MAP: dict[str, str] = {}
+PLAYER_TRACKS_LOCK = threading.Lock()
 LOG_LOCK = threading.Lock()
 
 
@@ -319,6 +332,42 @@ def _record_history(
 # ---------------------------------------------------------------------------
 # Backward-compatible REST endpoints for network/shortcut usage
 # ---------------------------------------------------------------------------
+
+
+@app.get("/api/player/stream/{track_id}")
+async def api_player_stream(track_id: str, request: Request):
+    """Stream a local audio track with native HTTP Range support."""
+    client_info = _extract_client_info(request)
+    with PLAYER_TRACKS_LOCK:
+        file_path = PLAYER_TRACK_MAP.get(track_id)
+
+    if not file_path or not os.path.isfile(file_path):
+        return JSONResponse({"error": "Brano non trovato."}, status_code=404)
+
+    _log_event("PLAY", client_info, f"Stream '{os.path.basename(file_path)}'")
+    media_type = mimetypes.guess_type(file_path)[0] or "audio/mpeg"
+    return FileResponse(path=file_path, media_type=media_type)
+
+
+@app.get("/api/player/artwork/{track_id}")
+async def api_player_artwork(track_id: str):
+    """Extract and serve embedded track artwork on demand."""
+    with PLAYER_TRACKS_LOCK:
+        file_path = PLAYER_TRACK_MAP.get(track_id)
+
+    if not file_path or not os.path.isfile(file_path):
+        return JSONResponse({"error": "Artwork non disponibile."}, status_code=404)
+
+    extracted = await asyncio.to_thread(extract_track_artwork, file_path)
+    if not extracted:
+        return JSONResponse({"error": "Nessuna copertina incorporata."}, status_code=404)
+
+    img_bytes, mime = extracted
+    return Response(
+        content=img_bytes,
+        media_type=mime,
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
 
 
 @app.get("/api/file/{token}")
@@ -748,19 +797,27 @@ def main_page(client: Client) -> None:
     # Main Content Container + Responsive Tabs (Top Desktop / Bottom Mobile)
     # -----------------------------------------------------------------------
     nav_state = {"tab": "download"}
+    tab_callbacks: dict[str, Any] = {}
+
+    def _on_tab_changed(tab_name: Any) -> None:
+        if tab_name == "player":
+            cb = tab_callbacks.get("on_player_enter")
+            if callable(cb):
+                cb()
 
     with ui.column().classes("w-full max-w-5xl mx-auto px-3 sm:px-4 pt-4 pb-24 sm:pb-6 gap-4"):
         with (
-            ui.tabs()
+            ui.tabs(on_change=lambda e: _on_tab_changed(e.value))
             .props("align=justify indicator-color=primary active-color=primary")
             .classes("hidden sm:flex w-full bg-[#181B22] rounded-lg border border-gray-800") as desktop_tabs
         ):
             ui.tab("download", label="Download", icon="download")
+            ui.tab("player", label="Player", icon="play_circle")
             ui.tab("settings", label="Impostazioni Avanzate", icon="tune")
             ui.tab("history", label="Cronologia", icon="history")
         desktop_tabs.bind_value(nav_state, "tab")
 
-        with ui.tab_panels(value="download").classes("w-full bg-transparent p-0") as panels:
+        with ui.tab_panels(value="download", on_change=lambda e: _on_tab_changed(e.value)).classes("w-full bg-transparent p-0") as panels:
             panels.bind_value(nav_state, "tab")
             # ===============================================================
             # TAB 1: DOWNLOAD
@@ -1235,14 +1292,807 @@ def main_page(client: Client) -> None:
 
                 ui_refs["history_container"] = ui.column().classes("w-full gap-2")
 
+            # ===============================================================
+            # TAB 4: PLAYER (Lightweight Audio Player)
+            # ===============================================================
+            with ui.tab_panel("player").classes("p-0 gap-3 sm:gap-4 flex flex-col"):
+                p_pref = load_player_state(default_dir=state["download_dir"])
+                favorites_set: set[str] = set(p_pref.get("favorites") or [])
+                player_runtime: dict[str, Any] = {
+                    "tracks": [],
+                    "filtered": [],
+                    "queue": [],
+                    "queue_pos": -1,
+                    "current": None,
+                    "is_playing": False,
+                    "shuffle": False,
+                    "repeat": "off",  # off | all | one
+                    "favorites_only": False,
+                    "search": "",
+                    "page_limit": 60,
+                    "loaded_once": False,
+                    "scanning": False,
+                    "scan_error": None,
+                }
+
+                def _save_player_prefs() -> None:
+                    p_pref["favorites"] = sorted(favorites_set)
+                    save_player_state(p_pref)
+
+                def _add_player_recent_dir(path: str) -> None:
+                    norm = os.path.normpath(path)
+                    key = os.path.normcase(norm)
+                    existing = [d for d in p_pref.get("player_recent_dirs", []) if os.path.normcase(os.path.normpath(d)) != key]
+                    p_pref["player_recent_dirs"] = [norm, *existing][:6]
+
+                # Hidden/Embedded lightweight HTML5 audio + JS seek/timer/MediaSession bridge
+                ui.add_body_html(
+                    """
+                    <script>
+                    window.ytfPlayer = window.ytfPlayer || {
+                        bound: false,
+                        seeking: false,
+                        fmtTime: function(sec) {
+                            if (!isFinite(sec) || sec < 0) return '00:00';
+                            const s = Math.floor(sec);
+                            const h = Math.floor(s / 3600);
+                            const m = Math.floor((s % 3600) / 60);
+                            const r = s % 60;
+                            const pad = (n) => (n < 10 ? '0' + n : '' + n);
+                            return h > 0 ? (h + ':' + pad(m) + ':' + pad(r)) : (pad(m) + ':' + pad(r));
+                        },
+                        bind: function() {
+                            const audio = document.getElementById('ytfetch-audio');
+                            const seek = document.getElementById('ytfetch-seek');
+                            const curEl = document.getElementById('ytfetch-time-cur');
+                            const durEl = document.getElementById('ytfetch-time-dur');
+                            if (!audio || !seek || this.bound) return;
+                            this.bound = true;
+
+                            seek.addEventListener('input', () => {
+                                this.seeking = true;
+                                if (isFinite(audio.duration) && audio.duration > 0 && curEl) {
+                                    curEl.textContent = this.fmtTime((parseFloat(seek.value) / 1000) * audio.duration);
+                                }
+                            });
+                            seek.addEventListener('change', () => {
+                                if (isFinite(audio.duration) && audio.duration > 0) {
+                                    audio.currentTime = (parseFloat(seek.value) / 1000) * audio.duration;
+                                }
+                                this.seeking = false;
+                            });
+                            audio.addEventListener('loadedmetadata', () => {
+                                if (durEl) durEl.textContent = this.fmtTime(audio.duration);
+                                seek.disabled = !(isFinite(audio.duration) && audio.duration > 0);
+                            });
+                            audio.addEventListener('timeupdate', () => {
+                                if (this.seeking) return;
+                                if (curEl) curEl.textContent = this.fmtTime(audio.currentTime);
+                                if (isFinite(audio.duration) && audio.duration > 0) {
+                                    seek.value = Math.round((audio.currentTime / audio.duration) * 1000);
+                                }
+                            });
+                            audio.addEventListener('play', () => {
+                                emitEvent('ytfetch-play-state', {playing: true});
+                            });
+                            audio.addEventListener('pause', () => {
+                                emitEvent('ytfetch-play-state', {playing: false});
+                            });
+                            audio.addEventListener('ended', () => {
+                                emitEvent('ytfetch-track-ended');
+                            });
+
+                            if ('mediaSession' in navigator) {
+                                try {
+                                    navigator.mediaSession.setActionHandler('play', () => audio.play());
+                                    navigator.mediaSession.setActionHandler('pause', () => audio.pause());
+                                    navigator.mediaSession.setActionHandler('nexttrack', () => emitEvent('ytfetch-media-next'));
+                                    navigator.mediaSession.setActionHandler('previoustrack', () => emitEvent('ytfetch-media-prev'));
+                                    navigator.mediaSession.setActionHandler('seekbackward', () => this.seekDelta(-10));
+                                    navigator.mediaSession.setActionHandler('seekforward', () => this.seekDelta(10));
+                                } catch (e) {}
+                            }
+                        },
+                        loadAndPlay: function(url, title, artist, album, artUrl) {
+                            this.bind();
+                            const audio = document.getElementById('ytfetch-audio');
+                            const seek = document.getElementById('ytfetch-seek');
+                            const curEl = document.getElementById('ytfetch-time-cur');
+                            const durEl = document.getElementById('ytfetch-time-dur');
+                            if (!audio) return;
+                            if (seek) { seek.value = 0; seek.disabled = true; }
+                            if (curEl) curEl.textContent = '00:00';
+                            if (durEl) durEl.textContent = '00:00';
+                            audio.src = url;
+                            audio.load();
+                            audio.play().catch(() => {});
+                            if ('mediaSession' in navigator && typeof MediaMetadata !== 'undefined') {
+                                try {
+                                    const artwork = artUrl ? [{ src: window.location.origin + artUrl }] : [];
+                                    navigator.mediaSession.metadata = new MediaMetadata({
+                                        title: title || 'Brano',
+                                        artist: artist || '',
+                                        album: album || '',
+                                        artwork: artwork
+                                    });
+                                } catch (e) {}
+                            }
+                        },
+                        togglePlay: function() {
+                            this.bind();
+                            const audio = document.getElementById('ytfetch-audio');
+                            if (!audio || !audio.src) return false;
+                            if (audio.paused) {
+                                audio.play().catch(() => {});
+                            } else {
+                                audio.pause();
+                            }
+                            return true;
+                        },
+                        seekDelta: function(deltaSec) {
+                            const audio = document.getElementById('ytfetch-audio');
+                            if (!audio || !isFinite(audio.duration)) return;
+                            audio.currentTime = Math.max(0, Math.min(audio.duration, (audio.currentTime || 0) + deltaSec));
+                        },
+                        setVolume: function(vol) {
+                            const audio = document.getElementById('ytfetch-audio');
+                            if (audio) audio.volume = Math.max(0, Math.min(1, vol));
+                        }
+                    };
+                    </script>
+                    """
+                )
+
+                # Queue Modal Dialog
+                with ui.dialog() as queue_dialog, ui.card().classes(
+                    "w-[95vw] sm:w-full max-w-xl max-h-[85vh] bg-[#181B22] border border-gray-700 p-4 gap-3"
+                ):
+                    with ui.row().classes("w-full items-center justify-between"):
+                        with ui.row().classes("items-center gap-2"):
+                            ui.icon("queue_music", color="primary").classes("text-2xl")
+                            ui.label("Coda di riproduzione").classes("text-base sm:text-lg font-semibold text-white")
+                        with ui.row().classes("items-center gap-1"):
+                            ui.button("Svuota", on_click=lambda: _clear_queue()).props("flat dense size=sm color=negative")
+                            ui.button(icon="close", on_click=queue_dialog.close).props("flat round dense color=grey")
+
+                    queue_scroll = ui.scroll_area().classes("w-full h-80 bg-[#0F1117] rounded border border-gray-800 p-2")
+
+                # 1. Player Folder Card
+                with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-4 gap-3"):
+                    with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                        with ui.row().classes("items-center gap-2 min-w-0"):
+                            ui.icon("library_music", color="primary").classes("text-xl shrink-0")
+                            ui.label("Libreria Musicale").classes("text-sm font-semibold text-gray-200")
+                        with ui.row().classes("items-center gap-2 flex-wrap"):
+                            if os.name == "nt":
+                                ui.button(
+                                    "Finestra Windows",
+                                    icon="desktop_windows",
+                                    on_click=lambda: asyncio.create_task(_pick_player_folder_native()),
+                                ).props("outline dense size=sm color=amber").classes("hidden sm:inline-flex")
+                            ui.button(
+                                "Cambia cartella",
+                                icon="drive_folder_upload",
+                                on_click=lambda: _open_player_folder_picker(),
+                            ).props("unelevated dense size=sm color=secondary").classes("min-h-[36px] px-3")
+                            ui.button(
+                                icon="refresh",
+                                on_click=lambda: asyncio.create_task(_scan_player_library(force=True)),
+                            ).props("outline dense size=sm color=grey-4").classes("min-h-[36px]").tooltip("Aggiorna libreria")
+
+                    with ui.element("div").classes("w-full flex flex-col sm:flex-row sm:items-center justify-between gap-2"):
+                        player_folder_lbl = ui.label(p_pref["player_dir"]).classes(
+                            "text-xs text-gray-300 bg-[#0F1117] border border-gray-800 rounded px-3 py-2 break-all flex-1"
+                        )
+                        with ui.row().classes("items-center justify-between sm:justify-end gap-3"):
+                            ui.button(
+                                "Cartella download",
+                                icon="download_done",
+                                on_click=lambda: asyncio.create_task(_set_player_folder(state["download_dir"])),
+                            ).props("flat dense no-caps size=sm color=primary")
+                            ui.switch("Sottocartelle").bind_value(p_pref, "recursive").on(
+                                "update:model-value",
+                                lambda _: (_save_player_prefs(), asyncio.create_task(_scan_player_library(force=True))),
+                            ).props("dense color=primary")
+
+                    player_recent_row = ui.row().classes("w-full flex-wrap items-center gap-1.5")
+
+                # 2. Now Playing Card
+                with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-4 gap-3"):
+                    with ui.element("div").classes("w-full flex flex-col sm:flex-row items-center gap-3 sm:gap-4"):
+                        with ui.element("div").classes(
+                            "w-28 h-28 sm:w-24 sm:h-24 rounded-xl bg-[#0F1117] border border-gray-800 flex items-center justify-center overflow-hidden shrink-0"
+                        ):
+                            np_art_img = ui.image().classes("w-full h-full object-cover")
+                            np_art_img.set_visibility(False)
+                            np_art_icon = ui.icon("music_note", color="primary").classes("text-4xl")
+
+                        with ui.column().classes("w-full sm:flex-1 gap-1 min-w-0 items-center sm:items-start text-center sm:text-left"):
+                            np_title = ui.label("Nessun brano in riproduzione").classes(
+                                "text-base font-semibold text-white truncate w-full"
+                            )
+                            np_subtitle = ui.label("Scegli un brano dalla libreria qui sotto").classes(
+                                "text-xs text-gray-400 truncate w-full"
+                            )
+                            with ui.row().classes("items-center gap-2 mt-1"):
+                                np_fav_btn = (
+                                    ui.button(icon="favorite_border", on_click=lambda: _toggle_current_favorite())
+                                    .props("flat round size=md color=grey-4")
+                                    .tooltip("Preferito")
+                                )
+                                np_queue_btn = (
+                                    ui.button("Coda (0)", icon="queue_music", on_click=lambda: _open_queue_dialog())
+                                    .props("outline dense no-caps size=sm color=grey-4")
+                                    .classes("px-2.5")
+                                )
+
+                    # Native HTML5 Audio + Client-side Seek Bar (zero server polling)
+                    ui.html(
+                        """
+                        <div class="w-full flex flex-col gap-1.5">
+                            <audio id="ytfetch-audio" preload="metadata" style="display:none;"></audio>
+                            <input id="ytfetch-seek" type="range" min="0" max="1000" value="0" disabled
+                                class="w-full accent-[#FF4757] cursor-pointer h-2 bg-gray-800 rounded-lg" />
+                            <div class="w-full flex justify-between text-xs text-gray-400 font-mono">
+                                <span id="ytfetch-time-cur">00:00</span>
+                                <span id="ytfetch-time-dur">00:00</span>
+                            </div>
+                        </div>
+                        """,
+                        sanitize=False,
+                    ).classes("w-full")
+
+                    # Playback Controls Row (mirrors mobilePlayer)
+                    with ui.row().classes("w-full items-center justify-between sm:justify-center gap-1 sm:gap-3 pt-1 no-wrap"):
+                        np_shuffle_btn = (
+                            ui.button(icon="shuffle", on_click=lambda: _toggle_shuffle())
+                            .props("flat round size=md color=grey-5")
+                            .tooltip("Casuale")
+                        )
+                        ui.button(
+                            icon="replay_10",
+                            on_click=lambda: ui.run_javascript("window.ytfPlayer && window.ytfPlayer.seekDelta(-10)"),
+                        ).props("flat round size=md color=grey-3").tooltip("-10s")
+                        ui.button(icon="skip_previous", on_click=lambda: _prev_track()).props(
+                            "flat round size=lg color=white"
+                        ).tooltip("Precedente")
+                        np_play_btn = (
+                            ui.button(icon="play_arrow", on_click=lambda: _toggle_play_pause())
+                            .props("round unelevated size=lg color=primary")
+                            .classes("min-w-[52px] min-h-[52px]")
+                        )
+                        ui.button(icon="skip_next", on_click=lambda: _next_track(auto_advance=False)).props(
+                            "flat round size=lg color=white"
+                        ).tooltip("Successivo")
+                        ui.button(
+                            icon="forward_10",
+                            on_click=lambda: ui.run_javascript("window.ytfPlayer && window.ytfPlayer.seekDelta(10)"),
+                        ).props("flat round size=md color=grey-3").tooltip("+10s")
+                        np_repeat_btn = (
+                            ui.button(icon="repeat", on_click=lambda: _cycle_repeat())
+                            .props("flat round size=md color=grey-5")
+                            .tooltip("Ripeti")
+                        )
+
+                    # Desktop volume control
+                    with ui.row().classes("hidden sm:flex w-full items-center justify-end gap-2"):
+                        ui.icon("volume_up", color="grey").classes("text-base")
+                        ui.slider(min=0, max=1, step=0.05, value=1.0).on(
+                            "update:model-value",
+                            lambda e: ui.run_javascript(f"window.ytfPlayer && window.ytfPlayer.setVolume({float(e.args or 1.0)})"),
+                        ).props("dense color=primary").classes("w-28")
+
+                # 3. Search, Filter, Sort & Quick Actions Bar
+                with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-4 gap-3"):
+                    with ui.element("div").classes("w-full flex flex-col sm:flex-row items-stretch sm:items-center gap-2"):
+                        player_search_input = (
+                            ui.input(placeholder="Cerca brano, artista o album...")
+                            .props("outlined dense dark clearable")
+                            .classes("w-full sm:flex-1")
+                        )
+                        player_search_input.on(
+                            "update:model-value",
+                            lambda e: _on_player_search_change(str(e.args or "")),
+                        )
+
+                        with ui.row().classes("w-full sm:w-auto items-center gap-2 flex-wrap"):
+                            player_fav_filter = (
+                                ui.toggle(
+                                    {"all": "Tutti", "fav": "Preferiti"},
+                                    value="all",
+                                    on_change=lambda e: _on_player_fav_filter(e.value == "fav"),
+                                )
+                                .props("dense no-caps unelevated toggle-color=primary color=grey-9")
+                                .classes("flex-1 sm:flex-initial")
+                            )
+                            player_sort_select = (
+                                ui.select(
+                                    {
+                                        "title": "Alfabetico",
+                                        "artist": "Artista",
+                                        "duration": "Durata",
+                                        "recent": "Recenti",
+                                    },
+                                    value=p_pref["sort_by"],
+                                    on_change=lambda e: _on_player_sort_change(str(e.value or "title")),
+                                )
+                                .props("outlined dense dark")
+                                .classes("w-32")
+                            )
+                            player_sort_dir_btn = (
+                                ui.button(
+                                    icon="arrow_downward" if p_pref["sort_desc"] else "arrow_upward",
+                                    on_click=lambda: _toggle_player_sort_dir(),
+                                )
+                                .props("outline dense color=grey-4")
+                                .classes("min-h-[38px]")
+                                .tooltip("Inverti ordine")
+                            )
+
+                    with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
+                        player_count_lbl = ui.label("Apri la tab Player per caricare la libreria.").classes("text-xs text-gray-400")
+                        with ui.row().classes("items-center gap-2"):
+                            ui.button("Riproduci tutto", icon="play_arrow", on_click=lambda: _play_all(shuffled=False)).props(
+                                "unelevated dense no-caps size=sm color=primary"
+                            ).classes("px-3 min-h-[34px]")
+                            ui.button("Casuale", icon="shuffle", on_click=lambda: _play_all(shuffled=True)).props(
+                                "outline dense no-caps size=sm color=grey-4"
+                            ).classes("px-3 min-h-[34px]")
+
+                # 4. Paginated Track List
+                player_tracks_container = ui.column().classes("w-full gap-1.5")
+
+                # ---------------------------------------------------------------
+                # Player Helpers
+                # ---------------------------------------------------------------
+                def _render_player_recent_dirs() -> None:
+                    player_recent_row.clear()
+                    current_key = os.path.normcase(os.path.normpath(p_pref["player_dir"]))
+                    with player_recent_row:
+                        ui.label("Cartelle:").classes("text-xs text-gray-400")
+                        for path in p_pref.get("player_recent_dirs", []):
+                            norm = os.path.normpath(path)
+                            label = os.path.basename(norm) or norm
+                            is_active = os.path.normcase(norm) == current_key
+                            btn = ui.button(
+                                label,
+                                icon="folder" if is_active else "history",
+                                on_click=lambda p=norm: asyncio.create_task(_set_player_folder(p)),
+                            ).props(
+                                f"{'unelevated' if is_active else 'outline'} dense no-caps size=sm color={'primary' if is_active else 'grey-5'}"
+                            )
+                            btn.tooltip(norm).classes("text-xs")
+
+                def _update_now_playing_ui() -> None:
+                    cur: AudioTrack | None = player_runtime["current"]
+                    if cur is None:
+                        np_title.set_text("Nessun brano in riproduzione")
+                        np_subtitle.set_text("Scegli un brano dalla libreria qui sotto")
+                        np_art_img.set_visibility(False)
+                        np_art_icon.set_visibility(True)
+                        np_fav_btn.props("icon=favorite_border color=grey-4")
+                    else:
+                        np_title.set_text(cur.title)
+                        sub_parts = [p for p in (cur.artist, cur.album) if p]
+                        np_subtitle.set_text(" · ".join(sub_parts) if sub_parts else cur.ext)
+                        if cur.has_artwork:
+                            np_art_img.set_source(f"/api/player/artwork/{cur.track_id}")
+                            np_art_img.set_visibility(True)
+                            np_art_icon.set_visibility(False)
+                        else:
+                            np_art_img.set_visibility(False)
+                            np_art_icon.set_visibility(True)
+                        is_fav = cur.track_id in favorites_set
+                        np_fav_btn.props(
+                            f"icon={'favorite' if is_fav else 'favorite_border'} color={'negative' if is_fav else 'grey-4'}"
+                        )
+
+                    np_play_btn.props(f"icon={'pause' if player_runtime['is_playing'] else 'play_arrow'}")
+                    np_queue_btn.set_text(f"Coda ({len(player_runtime['queue'])})")
+                    np_shuffle_btn.props(f"color={'primary' if player_runtime['shuffle'] else 'grey-5'}")
+                    rep = player_runtime["repeat"]
+                    if rep == "one":
+                        np_repeat_btn.props("icon=repeat_one color=primary")
+                    elif rep == "all":
+                        np_repeat_btn.props("icon=repeat color=primary")
+                    else:
+                        np_repeat_btn.props("icon=repeat color=grey-5")
+
+                def _render_queue_dialog() -> None:
+                    queue_scroll.clear()
+                    queue: list[AudioTrack] = player_runtime["queue"]
+                    qpos = int(player_runtime["queue_pos"])
+                    with queue_scroll:
+                        if not queue:
+                            with ui.column().classes("w-full items-center justify-center py-8 gap-2"):
+                                ui.icon("queue_music", color="grey").classes("text-3xl")
+                                ui.label("La coda è vuota.").classes("text-sm text-gray-400")
+                            return
+                        with ui.column().classes("w-full gap-1"):
+                            for idx, tr in enumerate(queue):
+                                is_cur = idx == qpos
+                                with ui.row().classes(
+                                    f"w-full items-center justify-between gap-2 px-2.5 py-2 rounded {'bg-[#1E232D] border border-primary/40' if is_cur else 'hover:bg-[#181B22]'}"
+                                ):
+                                    with (
+                                        ui.column()
+                                        .classes("gap-0 min-w-0 flex-1 cursor-pointer")
+                                        .on("click", lambda _, i=idx: _play_queue_index(i))
+                                    ):
+                                        ui.label(f"{idx + 1}. {tr.title}").classes(
+                                            f"text-sm truncate w-full {'text-primary font-semibold' if is_cur else 'text-gray-200'}"
+                                        )
+                                        ui.label(f"{tr.artist or 'Artista sconosciuto'} · {tr.duration_str}").classes(
+                                            "text-xs text-gray-400 truncate w-full"
+                                        )
+                                    ui.button(
+                                        icon="close",
+                                        on_click=lambda i=idx: _remove_queue_item(i),
+                                    ).props("flat round dense size=sm color=grey-4")
+
+                def _open_queue_dialog() -> None:
+                    _render_queue_dialog()
+                    queue_dialog.open()
+
+                def _play_queue_index(idx: int) -> None:
+                    queue: list[AudioTrack] = player_runtime["queue"]
+                    if not (0 <= idx < len(queue)):
+                        return
+                    player_runtime["queue_pos"] = idx
+                    track = queue[idx]
+                    player_runtime["current"] = track
+                    player_runtime["is_playing"] = True
+                    _update_now_playing_ui()
+                    _render_tracks_list()
+                    _render_queue_dialog()
+
+                    stream_url = f"/api/player/stream/{track.track_id}"
+                    art_url = f"/api/player/artwork/{track.track_id}" if track.has_artwork else ""
+                    ui.run_javascript(
+                        f"window.ytfPlayer && window.ytfPlayer.loadAndPlay("
+                        f"{json.dumps(stream_url)}, {json.dumps(track.title)}, "
+                        f"{json.dumps(track.artist)}, {json.dumps(track.album)}, {json.dumps(art_url)});"
+                    )
+
+                def _play_from_list(track: AudioTrack) -> None:
+                    source = list(player_runtime["filtered"] or player_runtime["tracks"])
+                    if track not in source:
+                        source = [track]
+                    if player_runtime["shuffle"]:
+                        rest = [t for t in source if t.track_id != track.track_id]
+                        random.shuffle(rest)
+                        player_runtime["queue"] = [track, *rest]
+                        _play_queue_index(0)
+                    else:
+                        player_runtime["queue"] = source
+                        try:
+                            start_idx = next(i for i, t in enumerate(source) if t.track_id == track.track_id)
+                        except StopIteration:
+                            start_idx = 0
+                        _play_queue_index(start_idx)
+
+                def _play_all(*, shuffled: bool) -> None:
+                    source = list(player_runtime["filtered"] or player_runtime["tracks"])
+                    if not source:
+                        ui.notify("Nessun brano disponibile nella libreria.", type="warning")
+                        return
+                    if shuffled:
+                        player_runtime["shuffle"] = True
+                        random.shuffle(source)
+                    player_runtime["queue"] = source
+                    _play_queue_index(0)
+
+                def _toggle_play_pause() -> None:
+                    if player_runtime["current"] is None:
+                        _play_all(shuffled=player_runtime["shuffle"])
+                        return
+                    ui.run_javascript("window.ytfPlayer && window.ytfPlayer.togglePlay();")
+
+                def _next_track(*, auto_advance: bool = False) -> None:
+                    queue: list[AudioTrack] = player_runtime["queue"]
+                    if not queue:
+                        return
+                    pos = int(player_runtime["queue_pos"])
+                    rep = player_runtime["repeat"]
+                    if auto_advance and rep == "one" and 0 <= pos < len(queue):
+                        _play_queue_index(pos)
+                        return
+                    if pos + 1 < len(queue):
+                        _play_queue_index(pos + 1)
+                    elif rep == "all":
+                        _play_queue_index(0)
+                    else:
+                        player_runtime["is_playing"] = False
+                        _update_now_playing_ui()
+
+                def _prev_track() -> None:
+                    queue: list[AudioTrack] = player_runtime["queue"]
+                    if not queue:
+                        return
+                    pos = int(player_runtime["queue_pos"])
+                    if pos > 0:
+                        _play_queue_index(pos - 1)
+                    elif player_runtime["repeat"] == "all":
+                        _play_queue_index(len(queue) - 1)
+                    elif 0 <= pos < len(queue):
+                        _play_queue_index(pos)
+
+                def _toggle_shuffle() -> None:
+                    player_runtime["shuffle"] = not player_runtime["shuffle"]
+                    cur = player_runtime["current"]
+                    queue: list[AudioTrack] = list(player_runtime["queue"])
+                    if player_runtime["shuffle"] and len(queue) > 1 and cur is not None:
+                        rest = [t for t in queue if t.track_id != cur.track_id]
+                        random.shuffle(rest)
+                        player_runtime["queue"] = [cur, *rest]
+                        player_runtime["queue_pos"] = 0
+                    _update_now_playing_ui()
+
+                def _cycle_repeat() -> None:
+                    order = {"off": "all", "all": "one", "one": "off"}
+                    player_runtime["repeat"] = order.get(player_runtime["repeat"], "off")
+                    _update_now_playing_ui()
+
+                def _add_to_queue(track: AudioTrack, *, play_next: bool = False) -> None:
+                    queue: list[AudioTrack] = player_runtime["queue"]
+                    if player_runtime["current"] is None and not queue:
+                        player_runtime["queue"] = [track]
+                        _play_queue_index(0)
+                        return
+                    if play_next:
+                        insert_at = max(0, int(player_runtime["queue_pos"]) + 1)
+                        queue.insert(insert_at, track)
+                        ui.notify(f"In coda dopo questo: {track.title}", type="info")
+                    else:
+                        queue.append(track)
+                        ui.notify(f"Aggiunto alla coda: {track.title}", type="info")
+                    _update_now_playing_ui()
+
+                def _remove_queue_item(idx: int) -> None:
+                    queue: list[AudioTrack] = player_runtime["queue"]
+                    if not (0 <= idx < len(queue)):
+                        return
+                    pos = int(player_runtime["queue_pos"])
+                    queue.pop(idx)
+                    if not queue:
+                        player_runtime["queue_pos"] = -1
+                    elif idx < pos:
+                        player_runtime["queue_pos"] = pos - 1
+                    elif idx == pos:
+                        player_runtime["queue_pos"] = min(pos, len(queue) - 1)
+                    _update_now_playing_ui()
+                    _render_queue_dialog()
+
+                def _clear_queue() -> None:
+                    player_runtime["queue"] = []
+                    player_runtime["queue_pos"] = -1
+                    _update_now_playing_ui()
+                    _render_queue_dialog()
+
+                def _toggle_favorite(track: AudioTrack) -> None:
+                    if track.track_id in favorites_set:
+                        favorites_set.remove(track.track_id)
+                    else:
+                        favorites_set.add(track.track_id)
+                    _save_player_prefs()
+                    _update_now_playing_ui()
+                    _apply_filters_and_render()
+
+                def _toggle_current_favorite() -> None:
+                    cur = player_runtime["current"]
+                    if cur is not None:
+                        _toggle_favorite(cur)
+
+                def _apply_filters_and_render() -> None:
+                    filtered = filter_tracks(
+                        player_runtime["tracks"],
+                        query=player_runtime["search"],
+                        favorites_only=player_runtime["favorites_only"],
+                        favorite_ids=favorites_set,
+                    )
+                    sorted_list = sort_tracks(
+                        filtered,
+                        sort_by=p_pref["sort_by"],
+                        descending=bool(p_pref["sort_desc"]),
+                    )
+                    player_runtime["filtered"] = sorted_list
+                    _render_tracks_list()
+
+                def _render_tracks_list() -> None:
+                    tracks: list[AudioTrack] = player_runtime["filtered"]
+                    total_all = len(player_runtime["tracks"])
+                    if player_runtime["scanning"]:
+                        player_count_lbl.set_text("Scansione cartella in corso...")
+                    elif player_runtime["scan_error"]:
+                        player_count_lbl.set_text(str(player_runtime["scan_error"]))
+                    else:
+                        player_count_lbl.set_text(f"{len(tracks)} brani mostrati (su {total_all} totali)")
+
+                    cur_id = player_runtime["current"].track_id if player_runtime["current"] else None
+                    limit = int(player_runtime["page_limit"])
+                    visible = tracks[:limit]
+
+                    player_tracks_container.clear()
+                    with player_tracks_container:
+                        if not player_runtime["loaded_once"] and not player_runtime["scanning"]:
+                            with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-6 items-center text-center"):
+                                ui.label("Caricamento libreria...").classes("text-sm text-gray-400")
+                            return
+
+                        if not visible:
+                            with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-8 items-center text-center gap-2"):
+                                ui.icon("music_off", color="grey").classes("text-4xl")
+                                ui.label(
+                                    "Nessun brano trovato con i filtri attuali."
+                                    if total_all > 0
+                                    else "Nessun file audio trovato nella cartella selezionata."
+                                ).classes("text-sm text-gray-400")
+                            return
+
+                        for track in visible:
+                            is_playing = track.track_id == cur_id
+                            is_fav = track.track_id in favorites_set
+                            with ui.card().classes(
+                                f"w-full p-2.5 border transition-colors {'bg-[#1F2430] border-primary/60' if is_playing else 'bg-[#181B22] border-gray-800 hover:bg-[#1E232D]'}"
+                            ):
+                                with ui.row().classes("w-full items-center justify-between gap-2.5 no-wrap"):
+                                    with (
+                                        ui.row()
+                                        .classes("items-center gap-2.5 min-w-0 flex-1 cursor-pointer no-wrap")
+                                        .on("click", lambda _, t=track: _play_from_list(t))
+                                    ):
+                                        if track.has_artwork:
+                                            ui.html(
+                                                f'<img src="/api/player/artwork/{track.track_id}" loading="lazy" '
+                                                'class="w-11 h-11 rounded-md object-cover bg-[#0F1117] shrink-0" />',
+                                                sanitize=False,
+                                            )
+                                        else:
+                                            with ui.element("div").classes(
+                                                "w-11 h-11 rounded-md bg-[#0F1117] border border-gray-800 flex items-center justify-center shrink-0"
+                                            ):
+                                                ui.icon(
+                                                    "equalizer" if is_playing else "music_note",
+                                                    color="primary" if is_playing else "grey",
+                                                ).classes("text-xl")
+
+                                        with ui.column().classes("gap-0.5 min-w-0 flex-1"):
+                                            ui.label(track.title).classes(
+                                                f"text-sm truncate w-full {'text-primary font-semibold' if is_playing else 'text-white font-medium'}"
+                                            )
+                                            meta_parts = [p for p in (track.artist, track.album, track.duration_str, track.ext) if p]
+                                            ui.label(" · ".join(meta_parts)).classes("text-xs text-gray-400 truncate w-full")
+
+                                    with ui.row().classes("items-center gap-0.5 shrink-0"):
+                                        ui.button(
+                                            icon="favorite" if is_fav else "favorite_border",
+                                            on_click=lambda t=track: _toggle_favorite(t),
+                                        ).props(f"flat round dense color={'negative' if is_fav else 'grey-4'}").tooltip("Preferito")
+                                        ui.button(
+                                            icon="queue_play_next",
+                                            on_click=lambda t=track: _add_to_queue(t, play_next=True),
+                                        ).props("flat round dense color=grey-4").tooltip("Riproduci dopo")
+                                        ui.button(
+                                            icon="playlist_add",
+                                            on_click=lambda t=track: _add_to_queue(t, play_next=False),
+                                        ).props("flat round dense color=grey-4").tooltip("Aggiungi alla coda")
+
+                        if len(tracks) > limit:
+                            remaining = len(tracks) - limit
+                            with ui.row().classes("w-full justify-center pt-2"):
+                                ui.button(
+                                    f"Mostra altri {min(60, remaining)} brani ({remaining} rimanenti)",
+                                    on_click=lambda: (
+                                        player_runtime.update({"page_limit": limit + 60}),
+                                        _render_tracks_list(),
+                                    ),
+                                ).props("outline no-caps color=primary").classes("min-h-[40px]")
+
+                async def _scan_player_library(*, force: bool = False) -> None:
+                    if player_runtime["scanning"]:
+                        return
+                    if player_runtime["loaded_once"] and not force:
+                        return
+                    player_runtime["scanning"] = True
+                    player_runtime["scan_error"] = None
+                    _render_tracks_list()
+
+                    tracks, err = await asyncio.to_thread(
+                        scan_audio_folder,
+                        p_pref["player_dir"],
+                        bool(p_pref["recursive"]),
+                    )
+                    with PLAYER_TRACKS_LOCK:
+                        for tr in tracks:
+                            PLAYER_TRACK_MAP[tr.track_id] = tr.path
+
+                    player_runtime["tracks"] = tracks
+                    player_runtime["loaded_once"] = True
+                    player_runtime["scanning"] = False
+                    player_runtime["scan_error"] = err
+                    player_runtime["page_limit"] = 60
+                    _apply_filters_and_render()
+
+                async def _set_player_folder(folder_path: str) -> None:
+                    cleaned = (folder_path or "").strip()
+                    if not cleaned:
+                        return
+                    norm = os.path.normpath(cleaned)
+                    p_pref["player_dir"] = norm
+                    _add_player_recent_dir(norm)
+                    _save_player_prefs()
+                    player_folder_lbl.set_text(norm)
+                    _render_player_recent_dirs()
+                    await _scan_player_library(force=True)
+
+                def _open_player_folder_picker() -> None:
+                    picker = FolderPickerDialog(
+                        initial_path=p_pref["player_dir"],
+                        recent_dirs=list(p_pref.get("player_recent_dirs", [])),
+                        on_select=lambda p: asyncio.create_task(_set_player_folder(p)),
+                    )
+                    picker.open()
+
+                async def _pick_player_folder_native() -> None:
+                    selected, err = await asyncio.to_thread(_pick_folder_native_windows, p_pref["player_dir"])
+                    if selected:
+                        await _set_player_folder(selected)
+                    elif err:
+                        ui.notify(err, type="warning")
+                        _open_player_folder_picker()
+
+                def _on_player_search_change(query: str) -> None:
+                    player_runtime["search"] = query
+                    player_runtime["page_limit"] = 60
+                    _apply_filters_and_render()
+
+                def _on_player_fav_filter(only_favs: bool) -> None:
+                    player_runtime["favorites_only"] = only_favs
+                    player_runtime["page_limit"] = 60
+                    _apply_filters_and_render()
+
+                def _on_player_sort_change(sort_key: str) -> None:
+                    p_pref["sort_by"] = sort_key
+                    _save_player_prefs()
+                    _apply_filters_and_render()
+
+                def _toggle_player_sort_dir() -> None:
+                    p_pref["sort_desc"] = not bool(p_pref["sort_desc"])
+                    player_sort_dir_btn.props(
+                        f"icon={'arrow_downward' if p_pref['sort_desc'] else 'arrow_upward'}"
+                    )
+                    _save_player_prefs()
+                    _apply_filters_and_render()
+
+                ui.on("ytfetch-track-ended", lambda: _next_track(auto_advance=True))
+                ui.on("ytfetch-media-next", lambda: _next_track(auto_advance=False))
+                ui.on("ytfetch-media-prev", lambda: _prev_track())
+                ui.on(
+                    "ytfetch-play-state",
+                    lambda e: (
+                        player_runtime.update({"is_playing": bool((e.args or {}).get("playing", False))}),
+                        _update_now_playing_ui(),
+                    ),
+                )
+
+                _render_player_recent_dirs()
+                _update_now_playing_ui()
+
+                def _on_player_enter() -> None:
+                    if not player_runtime["loaded_once"]:
+                        asyncio.create_task(_scan_player_library())
+
+                tab_callbacks["on_player_enter"] = _on_player_enter
+
     # Mobile Bottom Navigation Bar
     with ui.footer(fixed=True).classes("sm:hidden bg-[#14171F] border-t border-gray-800 p-0 pb-[env(safe-area-inset-bottom)]"):
         with (
-            ui.tabs()
+            ui.tabs(on_change=lambda e: _on_tab_changed(e.value))
             .props("align=justify dense active-color=primary indicator-color=primary no-caps")
             .classes("w-full") as mobile_tabs
         ):
             ui.tab("download", label="Download", icon="download")
+            ui.tab("player", label="Player", icon="play_circle")
             ui.tab("settings", label="Opzioni", icon="tune")
             ui.tab("history", label="Cronologia", icon="history")
         mobile_tabs.bind_value(nav_state, "tab")
@@ -1505,6 +2355,8 @@ def main_page(client: Client) -> None:
 
                 result_download_btn.set_visibility(bool(client_token))
                 result_open_btn.set_visibility(delivery_mode in ("local", "both"))
+                if delivery_mode in ("local", "both"):
+                    player_runtime["loaded_once"] = False
                 _record_history(
                     title=result.title,
                     audio_format=settings_obj.audio_format,

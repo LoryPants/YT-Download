@@ -7,7 +7,8 @@
 - **Interfaccia moderna Dark-Mode**: UI reattiva in Python con anteprima del brano o della playlist, controlli rapidi e finestra informativa per l'accesso da rete locale.
 - **Destinazione flessibile a runtime**: scegli direttamente dalla UI se salvare i brani **Sul PC**, inviarli **Su questo dispositivo** (download diretto nel browser come file audio o ZIP per le playlist), oppure **Entrambi**.
 - **Selezione dinamica della cartella**: esplora dischi e cartelle direttamente dal browser, usa le scorciatoie rapide (*Musica*, *Download*, *Desktop*, *Home*), passa con un click tra le **cartelle recenti** e crea nuove sottocartelle al volo.
-- **Progresso live e Cronologia**: barra di avanzamento in tempo reale con velocità, ETA, contatore brani nelle playlist, tasto **Annulla** e cronologia dei download della sessione.
+- **Progresso live e Cronologia**: barra di avanzamento in tempo reale con velocità, ETA, contatore brani nelle playlist, tasto **Annulla** e cronologia persistente (`history.json`).
+- **Player Audio integrato e leggero**: scheda dedicata con streaming nativo browser (zero decodifica lato server), cambio dinamico della cartella, coda di riproduzione, preferiti, ricerca, ordinamento (*Alfabetico*, *Artista*, *Durata*, *Recenti*), `-10s`/`+10s`, shuffle e ripeti.
 - **Impostazioni Avanzate** (salvate automaticamente in `config.json`):
   - **Audio & Formato**: scelta tra `MP3`, `M4A (AAC)`, `Opus`, `FLAC (Lossless)` e `WAV`, con selezione del bitrate (`128`, `192`, `256`, `320 kbps` o *Migliore disponibile*).
   - **Playlist & Mix**: modalità *Brano singolo* oppure *Intera Playlist / Mix*, con creazione automatica di una sottocartella dedicata e limite massimo di brani scaricabili.
@@ -99,7 +100,7 @@ Apri il browser su **`http://127.0.0.1:5000`** oppure usa l'indirizzo di rete lo
 | Variabile | Default | Descrizione |
 | :--- | :--- | :--- |
 | `YTFETCH_DOWNLOAD_DIR` | Cartella Musica locale (`/downloads` in Docker) | Cartella predefinita dei download |
-| `YTFETCH_DATA_DIR` | Directory del progetto (`/data` in Docker) | Directory in cui salvare `config.json` e `history.json` |
+| `YTFETCH_DATA_DIR` | Directory del progetto (`/data` in Docker) | Directory in cui salvare `config.json`, `history.json` e `player_state.json` |
 | `YTFETCH_COOKIES_PATH` | `cookies.txt` in `DATA_DIR` o root | Percorso esplicito al file `cookies.txt` |
 | `YTFETCH_HOST` | `0.0.0.0` | Indirizzo di ascolto del server |
 | `YTFETCH_PORT` | `5000` | Porta HTTP del server |
@@ -112,6 +113,7 @@ Apri il browser su **`http://127.0.0.1:5000`** oppure usa l'indirizzo di rete lo
 - `config.py` — Gestione e persistenza delle impostazioni (`config.json`) e della cronologia (`history.json`)
 - `downloader.py` — Motore `yt-dlp` con progress hook, annullamento e supporto playlist
 - `folder_picker.py` — Selettore cartelle interattivo integrato nella UI
+- `player.py` — Motore leggero del Player Audio (scansione cartelle, cache metadati ed estrazione copertine)
 - `Dockerfile`, `docker-compose.yml`, `.dockerignore`, `run-docker.ps1` — Configurazione Docker e rebuild con pulizia automatica
 - `tests/test_ytfetch.py` — Suite di unit test
 

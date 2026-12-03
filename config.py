@@ -11,6 +11,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.normpath(os.environ.get("YTFETCH_DATA_DIR", "").strip() or BASE_DIR)
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 HISTORY_PATH = os.path.join(DATA_DIR, "history.json")
+PLAYER_STATE_PATH = os.path.join(DATA_DIR, "player_state.json")
 HISTORY_MAX_ITEMS = 100
 COOKIES_PATH = os.path.join(BASE_DIR, "cookies.txt")
 
@@ -285,3 +286,77 @@ def save_history(
 def clear_history(path: str = HISTORY_PATH) -> None:
     """Clear persisted download history on disk."""
     save_history([], path=path)
+
+
+_PLAYER_SORT_KEYS = {"title", "artist", "duration", "recent"}
+
+
+def load_player_state(
+    path: str = PLAYER_STATE_PATH,
+    default_dir: str | None = None,
+) -> dict[str, Any]:
+    """Load persisted Audio Player folder, sorting, and favorites preferences."""
+    fallback_dir = os.path.normpath(default_dir) if default_dir else get_default_download_dir()
+    defaults: dict[str, Any] = {
+        "player_dir": fallback_dir,
+        "player_recent_dirs": [fallback_dir],
+        "recursive": True,
+        "sort_by": "title",
+        "sort_desc": False,
+        "favorites": [],
+    }
+    if not os.path.exists(path):
+        return defaults
+
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return defaults
+
+    if not isinstance(raw, dict):
+        return defaults
+
+    player_dir = str(raw.get("player_dir") or "").strip() or fallback_dir
+    player_dir = os.path.normpath(player_dir)
+
+    raw_recent = raw.get("player_recent_dirs", [])
+    recent_dirs: list[str] = []
+    seen_dirs: set[str] = set()
+    if isinstance(raw_recent, list):
+        for item in raw_recent:
+            if isinstance(item, str) and item.strip():
+                norm = os.path.normpath(item.strip())
+                key = os.path.normcase(norm)
+                if key not in seen_dirs:
+                    seen_dirs.add(key)
+                    recent_dirs.append(norm)
+                    if len(recent_dirs) >= 6:
+                        break
+    if not recent_dirs:
+        recent_dirs = [player_dir]
+
+    sort_by = str(raw.get("sort_by", "title")).lower()
+    if sort_by not in _PLAYER_SORT_KEYS:
+        sort_by = "title"
+
+    raw_favs = raw.get("favorites", [])
+    favorites = [str(f) for f in raw_favs if isinstance(f, str) and f.strip()] if isinstance(raw_favs, list) else []
+
+    return {
+        "player_dir": player_dir,
+        "player_recent_dirs": recent_dirs,
+        "recursive": bool(raw.get("recursive", True)),
+        "sort_by": sort_by,
+        "sort_desc": bool(raw.get("sort_desc", False)),
+        "favorites": favorites,
+    }
+
+
+def save_player_state(data: dict[str, Any], path: str = PLAYER_STATE_PATH) -> None:
+    """Persist Audio Player folder, sorting, and favorites preferences to JSON."""
+    directory = os.path.dirname(os.path.abspath(path))
+    if directory and not os.path.exists(directory):
+        os.makedirs(directory, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)

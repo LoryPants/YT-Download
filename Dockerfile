@@ -18,7 +18,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py config.py downloader.py folder_picker.py ./
+COPY app.py config.py downloader.py folder_picker.py player.py ./
 
 RUN mkdir -p /downloads /data
 

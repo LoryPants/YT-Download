@@ -15,6 +15,7 @@ import app as ytf_app
 import config
 import downloader
 import folder_picker
+import player
 
 
 class TestConfig(unittest.TestCase):
@@ -371,6 +372,72 @@ class TestClientLoggingHelpers(unittest.TestCase):
         line = buf.getvalue().strip()
         self.assertIn("[DOWNLOAD]", line)
         self.assertIn("172.20.10.4 | iPhone (Safari) | id:abcdef12 -> Avvio test", line)
+
+
+class TestPlayerEngine(unittest.TestCase):
+    """Tests for lightweight audio scanning, sorting, filtering, and player state persistence."""
+
+    def test_scan_filter_and_sort_tracks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sub = os.path.join(tmpdir, "SubAlbum")
+            os.makedirs(sub, exist_ok=True)
+            f_root = os.path.join(tmpdir, "Beta Track.mp3")
+            f_sub = os.path.join(sub, "Alpha Track.flac")
+            f_ignored = os.path.join(tmpdir, "notes.txt")
+            for p in (f_root, f_sub, f_ignored):
+                with open(p, "wb") as fh:
+                    fh.write(b"dummy")
+
+            # Non-recursive should only see root mp3
+            tracks_flat, err_flat = player.scan_audio_folder(tmpdir, recursive=False)
+            self.assertIsNone(err_flat)
+            self.assertEqual(len(tracks_flat), 1)
+            self.assertEqual(tracks_flat[0].title, "Beta Track")
+
+            # Recursive should see both mp3 and flac, ignoring .txt
+            tracks_rec, err_rec = player.scan_audio_folder(tmpdir, recursive=True)
+            self.assertIsNone(err_rec)
+            self.assertEqual(len(tracks_rec), 2)
+
+            sorted_alpha = player.sort_tracks(tracks_rec, sort_by="title", descending=False)
+            self.assertEqual([t.title for t in sorted_alpha], ["Alpha Track", "Beta Track"])
+
+            sorted_desc = player.sort_tracks(tracks_rec, sort_by="title", descending=True)
+            self.assertEqual([t.title for t in sorted_desc], ["Beta Track", "Alpha Track"])
+
+            filtered_q = player.filter_tracks(tracks_rec, query="alpha")
+            self.assertEqual([t.title for t in filtered_q], ["Alpha Track"])
+
+            favs = {sorted_alpha[1].track_id}
+            filtered_fav = player.filter_tracks(tracks_rec, favorites_only=True, favorite_ids=favs)
+            self.assertEqual([t.title for t in filtered_fav], ["Beta Track"])
+
+            # Missing folder error
+            missing_tracks, missing_err = player.scan_audio_folder(os.path.join(tmpdir, "nope"))
+            self.assertEqual(missing_tracks, [])
+            self.assertIsNotNone(missing_err)
+
+    def test_player_state_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "player_state.json")
+            initial = config.load_player_state(state_path, default_dir=tmpdir)
+            self.assertEqual(initial["player_dir"], os.path.normpath(tmpdir))
+            self.assertTrue(initial["recursive"])
+
+            initial["sort_by"] = "recent"
+            initial["sort_desc"] = True
+            initial["favorites"] = ["abc123def456"]
+            config.save_player_state(initial, state_path)
+
+            reloaded = config.load_player_state(state_path, default_dir=tmpdir)
+            self.assertEqual(reloaded["sort_by"], "recent")
+            self.assertTrue(reloaded["sort_desc"])
+            self.assertEqual(reloaded["favorites"], ["abc123def456"])
+
+            with open(state_path, "w", encoding="utf-8") as fh:
+                fh.write("{corrupt")
+            fallback = config.load_player_state(state_path, default_dir=tmpdir)
+            self.assertEqual(fallback["sort_by"], "title")
 
 
 if __name__ == "__main__":
