@@ -18,8 +18,9 @@ from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
+from fastapi import Request
 from fastapi.responses import FileResponse, JSONResponse
-from nicegui import app, ui
+from nicegui import Client, app, ui
 from starlette.background import BackgroundTask
 
 from config import (
@@ -54,6 +55,82 @@ HISTORY_LOCK = threading.Lock()
 CLIENT_FILE_TTL_SECONDS = 1200  # 20 minutes
 PENDING_CLIENT_FILES: dict[str, dict[str, Any]] = {}
 CLIENT_FILES_LOCK = threading.Lock()
+LOG_LOCK = threading.Lock()
+
+
+def _parse_device_label(user_agent: str | None) -> str:
+    """Extract a concise device/browser label from an HTTP User-Agent string."""
+    ua = (user_agent or "").strip()
+    if not ua:
+        return "Unknown"
+    low = ua.lower()
+
+    if "iphone" in low:
+        os_name = "iPhone"
+    elif "ipad" in low:
+        os_name = "iPad"
+    elif "android" in low:
+        os_name = "Android"
+    elif "windows" in low:
+        os_name = "Windows"
+    elif "mac os x" in low or "macintosh" in low:
+        os_name = "macOS"
+    elif "linux" in low:
+        os_name = "Linux"
+    else:
+        os_name = "Device"
+
+    if "shortcuts" in low or "cfnetwork" in low:
+        client_name = "Shortcuts"
+    elif "curl/" in low:
+        return "curl"
+    elif "python" in low or "httpx" in low or "aiohttp" in low:
+        return "Python-Client"
+    elif "edg/" in low or "edga/" in low or "edgios/" in low:
+        client_name = "Edge"
+    elif "crios/" in low or "chrome/" in low:
+        client_name = "Chrome"
+    elif "fxios/" in low or "firefox/" in low:
+        client_name = "Firefox"
+    elif "safari/" in low:
+        client_name = "Safari"
+    else:
+        return os_name
+
+    return f"{os_name} ({client_name})"
+
+
+def _extract_client_info(request: Request | None, client_id: str | None = None) -> dict[str, str]:
+    """Build client IP, device label, and short session ID from a request."""
+    ip = "unknown"
+    user_agent = ""
+    if request is not None:
+        try:
+            xff = request.headers.get("x-forwarded-for", "")
+            if xff:
+                ip = xff.split(",")[0].strip() or "unknown"
+            elif request.client is not None and request.client.host:
+                ip = str(request.client.host)
+            user_agent = request.headers.get("user-agent", "")
+        except Exception:
+            pass
+
+    device = _parse_device_label(user_agent)
+    short_id = client_id[:8] if client_id else "api"
+    return {
+        "ip": ip,
+        "device": device,
+        "id": short_id,
+        "label": f"{ip} | {device} | id:{short_id}",
+    }
+
+
+def _log_event(tag: str, client_info: dict[str, str], message: str) -> None:
+    """Print a structured, thread-safe activity line to the server terminal."""
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    who = client_info.get("label") or "unknown"
+    with LOG_LOCK:
+        print(f"[{ts}] [{tag:<8}] {who} -> {message}", flush=True)
 
 
 def get_lan_ip() -> str:
@@ -245,15 +322,18 @@ def _record_history(
 
 
 @app.get("/api/file/{token}")
-async def api_serve_client_file(token: str):
+async def api_serve_client_file(token: str, request: Request):
     """Serve a prepared audio file or playlist ZIP for client browser download."""
+    client_info = _extract_client_info(request)
     _cleanup_expired_client_files()
     with CLIENT_FILES_LOCK:
         entry = PENDING_CLIENT_FILES.get(token)
 
     if not entry or not os.path.isfile(entry["path"]):
+        _log_event("SERVE-404", client_info, f"File scaduto o non trovato (token={token[:8]})")
         return JSONResponse({"error": "File non più disponibile o scaduto."}, status_code=404)
 
+    _log_event("SERVE", client_info, f"Invio file '{entry['filename']}'")
     media_type = mimetypes.guess_type(entry["filename"])[0] or "application/octet-stream"
     return FileResponse(
         path=entry["path"],
@@ -263,27 +343,32 @@ async def api_serve_client_file(token: str):
 
 
 @app.get("/info")
-async def api_info(url: str | None = None) -> JSONResponse:
+async def api_info(request: Request, url: str | None = None) -> JSONResponse:
     """Return video or playlist metadata as JSON."""
+    client_info = _extract_client_info(request)
     if not url or not url.strip():
         return JSONResponse({"error": "No 'url' query parameter provided."}, status_code=400)
 
     settings = load_settings()
     try:
         info = await asyncio.to_thread(fetch_media_info, url.strip(), settings)
+        _log_event("API-INFO", client_info, f"'{info.get('title')}' ({url.strip()})")
         return JSONResponse(info, status_code=200)
     except Exception as exc:
+        _log_event("ERROR", client_info, f"API /info fallita ({url.strip()}): {exc}")
         return JSONResponse({"error": str(exc)}, status_code=500)
 
 
 @app.get("/download")
 async def api_download(
+    request: Request,
     url: str | None = None,
     folder: str | None = None,
     playlist: str | None = None,
     delivery: str | None = None,
 ):
     """Download audio locally and/or stream it directly to the requesting client."""
+    client_info = _extract_client_info(request)
     if not url or not url.strip():
         return JSONResponse({"error": "No 'url' query parameter provided."}, status_code=400)
 
@@ -307,6 +392,9 @@ async def api_download(
         dl_temp_dir = tempfile.mkdtemp(prefix="ytfetch_api_")
         exec_settings = replace(settings, download_dir=dl_temp_dir, skip_existing=False)
 
+    kind = "playlist" if exec_settings.download_playlist else "singolo"
+    _log_event("API-DL", client_info, f"Avvio ({delivery_mode}, {exec_settings.audio_format.upper()}, {kind}) | {url.strip()}")
+
     result = await asyncio.to_thread(download_audio, url.strip(), exec_settings)
     if result.success:
         if delivery_mode in ("client", "both"):
@@ -318,6 +406,7 @@ async def api_download(
                 )
             except Exception as exc:
                 _cleanup_temp_dir(dl_temp_dir)
+                _log_event("ERROR", client_info, f"Packaging fallito: {exc}")
                 return JSONResponse({"error": str(exc)}, status_code=500)
 
             cleanup_dirs = [d for d in (dl_temp_dir, zip_temp_dir) if d]
@@ -330,6 +419,7 @@ async def api_download(
                 total_count=result.total_count,
                 delivery_mode=delivery_mode,
             )
+            _log_event("DONE", client_info, f"'{result.title}' -> inviato al client '{filename}'")
             media_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
             return FileResponse(
                 path=artifact_path,
@@ -347,6 +437,7 @@ async def api_download(
             total_count=result.total_count,
             delivery_mode="local",
         )
+        _log_event("DONE", client_info, f"'{result.title}' -> salvato in '{result.download_dir}'")
         return JSONResponse(
             {
                 "success": True,
@@ -361,6 +452,7 @@ async def api_download(
         )
 
     _cleanup_temp_dir(dl_temp_dir)
+    _log_event("ERROR", client_info, f"API /download fallita: {result.error}")
     _record_history(
         title=result.title or url.strip(),
         audio_format=settings.audio_format,
@@ -378,8 +470,10 @@ async def api_download(
 
 
 @ui.page("/")
-def main_page() -> None:
+def main_page(client: Client) -> None:
     """Render the ytFetch web interface."""
+    client_info = _extract_client_info(client.request, client_id=client.id)
+    _log_event("CONNECT", client_info, "Sessione UI aperta")
     ui.colors(
         primary="#FF4757",
         secondary="#2F3542",
@@ -1198,7 +1292,13 @@ def main_page() -> None:
         try:
             info = await asyncio.to_thread(fetch_media_info, url, _current_settings_obj())
             _render_preview(info)
+            _log_event(
+                "PREVIEW",
+                client_info,
+                f"'{info.get('title')}' ({info.get('entry_count', 1)} brani) | {url}",
+            )
         except Exception as exc:
+            _log_event("ERROR", client_info, f"Anteprima fallita ({url}): {exc}")
             ui.notify(f"Errore anteprima: {exc}", type="negative")
         finally:
             preview_btn.enable()
@@ -1233,13 +1333,30 @@ def main_page() -> None:
 
     progress_timer = ui.timer(0.25, _sync_progress_ui, active=False)
 
+    logged_tracks: set[tuple[int, str]] = set()
+
     def _on_progress_callback(payload: dict[str, Any]) -> None:
+        track_to_log: tuple[int, int, str] | None = None
         with progress_lock:
             progress_state.update(payload)
+            if payload.get("phase") == "downloading":
+                idx = int(payload.get("track_index") or 1)
+                total = int(payload.get("track_total") or 1)
+                title = str(payload.get("current_title") or "").strip()
+                if title and title not in ("Recupero informazioni...", "Preparazione download..."):
+                    key = (idx, title)
+                    if key not in logged_tracks:
+                        logged_tracks.add(key)
+                        track_to_log = (idx, total, title)
+        if track_to_log is not None:
+            idx, total, title = track_to_log
+            prefix = f"Brano {idx}/{total}: " if total > 1 else "Brano: "
+            _log_event("TRACK", client_info, f"{prefix}'{title}'")
 
     def _cancel_download() -> None:
         cancel_event.set()
         cancel_btn.disable()
+        _log_event("CANCEL", client_info, "Richiesta annullamento download")
         ui.notify("Annullamento in corso...", type="warning")
 
     cancel_btn.on_click(_cancel_download)
@@ -1262,6 +1379,14 @@ def main_page() -> None:
             dl_temp_dir = tempfile.mkdtemp(prefix="ytfetch_dl_")
             exec_settings = replace(settings_obj, download_dir=dl_temp_dir, skip_existing=False)
 
+        kind = "playlist" if exec_settings.download_playlist else "singolo"
+        dest_label = "client" if delivery_mode == "client" else exec_settings.download_dir
+        _log_event(
+            "DOWNLOAD",
+            client_info,
+            f"Avvio (mode={delivery_mode}, {exec_settings.audio_format.upper()} {exec_settings.audio_quality}, {kind}, dest={dest_label}) | {url}",
+        )
+
         runtime_state["downloading"] = True
         runtime_state["last_download_token"] = None
         runtime_state["last_download_filename"] = None
@@ -1272,6 +1397,7 @@ def main_page() -> None:
         result_banner.set_visibility(False)
 
         with progress_lock:
+            logged_tracks.clear()
             progress_state.update(
                 {
                     "active": True,
@@ -1342,6 +1468,7 @@ def main_page() -> None:
                 result_detail.set_text(artifact_error)
                 result_download_btn.set_visibility(False)
                 result_open_btn.set_visibility(delivery_mode in ("local", "both"))
+                _log_event("ERROR", client_info, f"Packaging dispositivo fallito: {artifact_error}")
                 _record_history(
                     title=result.title or url,
                     audio_format=settings_obj.audio_format,
@@ -1360,18 +1487,21 @@ def main_page() -> None:
 
                 if delivery_mode == "client":
                     result_detail.set_text(f"Inviato al dispositivo: {client_filename}")
+                    _log_event("DONE", client_info, f"'{result.title}' ({result.total_count} brani) -> inviato '{client_filename}'")
                 elif delivery_mode == "both":
                     detail_path = result.files[0] if len(result.files) == 1 else result.download_dir
                     runtime_state["last_saved_dir"] = (
                         os.path.dirname(result.files[0]) if result.files else result.download_dir
                     )
                     result_detail.set_text(f"Salvato in: {detail_path} · Inviato: {client_filename}")
+                    _log_event("DONE", client_info, f"'{result.title}' -> PC '{detail_path}' + client '{client_filename}'")
                 else:
                     detail_path = result.files[0] if len(result.files) == 1 else result.download_dir
                     runtime_state["last_saved_dir"] = (
                         os.path.dirname(result.files[0]) if result.files else result.download_dir
                     )
                     result_detail.set_text(f"Salvato in: {detail_path}")
+                    _log_event("DONE", client_info, f"'{result.title}' -> salvato in '{detail_path}'")
 
                 result_download_btn.set_visibility(bool(client_token))
                 result_open_btn.set_visibility(delivery_mode in ("local", "both"))
@@ -1392,6 +1522,7 @@ def main_page() -> None:
                 )
         elif result.cancelled:
             _cleanup_temp_dir(dl_temp_dir)
+            _log_event("CANCEL", client_info, f"Download annullato: '{result.title or url}'")
             result_icon.props("name=cancel color=warning")
             result_heading.set_text("Download annullato")
             result_detail.set_text(result.error or "Operazione interrotta dall'utente.")
@@ -1408,6 +1539,7 @@ def main_page() -> None:
             ui.notify("Download annullato.", type="warning")
         else:
             _cleanup_temp_dir(dl_temp_dir)
+            _log_event("ERROR", client_info, f"Download fallito ({url}): {result.error}")
             result_icon.props("name=error color=negative")
             result_heading.set_text("Errore durante il download")
             result_detail.set_text(result.error or "Errore sconosciuto.")

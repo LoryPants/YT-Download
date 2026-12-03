@@ -136,6 +136,7 @@ def build_ydl_opts(
         "restrictfilenames": settings.restrict_filenames,
         "quiet": True,
         "no_warnings": True,
+        "noprogress": True,
         "socket_timeout": 20,
         "retries": settings.retries,
         "fragment_retries": settings.retries,
@@ -194,6 +195,7 @@ def fetch_media_info(url: str, settings: DownloadSettings) -> dict[str, Any]:
     probe_opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
+        "noprogress": True,
         "noplaylist": not settings.download_playlist,
         "socket_timeout": 20,
     }

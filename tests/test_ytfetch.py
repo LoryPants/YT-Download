@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import tempfile
 import unittest
 import zipfile
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import app as ytf_app
@@ -130,6 +133,7 @@ class TestDownloader(unittest.TestCase):
         )
         opts = downloader.build_ydl_opts(settings, is_playlist=False)
         self.assertTrue(opts["noplaylist"])
+        self.assertTrue(opts["noprogress"])
         self.assertTrue(opts["writethumbnail"])
         keys = [pp["key"] for pp in opts["postprocessors"]]
         self.assertEqual(
@@ -312,6 +316,61 @@ class TestClientDeliveryHelpers(unittest.TestCase):
             ytf_app._cleanup_expired_client_files()
             self.assertFalse(os.path.exists(temp_dl_dir))
             self.assertTrue(os.path.isfile(perm_file))
+
+
+class TestClientLoggingHelpers(unittest.TestCase):
+    """Tests for device/IP parsing and structured terminal logging."""
+
+    def test_parse_device_label(self) -> None:
+        self.assertEqual(
+            ytf_app._parse_device_label(
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1"
+            ),
+            "iPhone (Safari)",
+        )
+        self.assertEqual(
+            ytf_app._parse_device_label(
+                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36"
+            ),
+            "Android (Chrome)",
+        )
+        self.assertEqual(
+            ytf_app._parse_device_label(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0"
+            ),
+            "Windows (Edge)",
+        )
+        self.assertEqual(ytf_app._parse_device_label("curl/8.4.0"), "curl")
+        self.assertEqual(ytf_app._parse_device_label(""), "Unknown")
+
+    def test_extract_client_info_and_log_event(self) -> None:
+        req = SimpleNamespace(
+            headers={
+                "user-agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Safari/604.1",
+            },
+            client=SimpleNamespace(host="172.20.10.4"),
+        )
+        info = ytf_app._extract_client_info(req, client_id="abcdef1234567890")
+        self.assertEqual(info["ip"], "172.20.10.4")
+        self.assertEqual(info["device"], "iPhone (Safari)")
+        self.assertEqual(info["id"], "abcdef12")
+        self.assertEqual(info["label"], "172.20.10.4 | iPhone (Safari) | id:abcdef12")
+
+        # X-Forwarded-For takes precedence when behind a proxy/tunnel
+        req_xff = SimpleNamespace(
+            headers={"x-forwarded-for": "192.168.1.50, 10.0.0.1", "user-agent": "curl/8.4.0"},
+            client=SimpleNamespace(host="127.0.0.1"),
+        )
+        info_xff = ytf_app._extract_client_info(req_xff)
+        self.assertEqual(info_xff["ip"], "192.168.1.50")
+        self.assertEqual(info_xff["id"], "api")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            ytf_app._log_event("DOWNLOAD", info, "Avvio test")
+        line = buf.getvalue().strip()
+        self.assertIn("[DOWNLOAD]", line)
+        self.assertIn("172.20.10.4 | iPhone (Safari) | id:abcdef12 -> Avvio test", line)
 
 
 if __name__ == "__main__":
