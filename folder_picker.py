@@ -207,7 +207,7 @@ class FolderPickerDialog:
         self.current_path = self._resolve_start_path(initial_path, self.root_dir)
 
         with ui.dialog() as self.dialog, ui.card().classes(
-            "w-[95vw] sm:w-full max-w-2xl max-h-[90vh] bg-[#181B22] border border-gray-700 p-3.5 sm:p-5 gap-2.5"
+            "w-[95vw] sm:w-full max-w-2xl max-h-[90vh] bg-[#0E1015] border border-[#2C3344] shadow-2xl shadow-black/80 p-3.5 sm:p-5 gap-2.5"
         ):
             with ui.row().classes("w-full items-center justify-between no-wrap"):
                 with ui.row().classes("items-center gap-2 min-w-0"):
@@ -221,7 +221,7 @@ class FolderPickerDialog:
                     "Musica",
                     icon="library_music",
                     on_click=lambda: self._navigate(self.root_dir),
-                ).props("outline dense size=sm color=primary").classes("text-xs")
+                ).props("unelevated dense no-caps size=sm").classes("ytf-btn-action text-xs px-2.5")
 
                 for recent in self.recent_dirs[:4]:
                     short_name = os.path.basename(os.path.normpath(recent)) or recent
@@ -229,14 +229,14 @@ class FolderPickerDialog:
                         short_name,
                         icon="history",
                         on_click=lambda p=recent: self._navigate(p),
-                    ).props("flat dense size=sm color=amber").tooltip(recent).classes("text-xs")
+                    ).props("unelevated dense no-caps size=sm").tooltip(recent).classes("ytf-chip text-xs px-2.5")
 
             # Path bar + Up button
             with ui.row().classes("w-full items-center gap-2 no-wrap"):
                 ui.button(
                     icon="arrow_upward",
                     on_click=lambda: self._navigate(get_parent_dir(self.current_path, self.root_dir)),
-                ).props("outline dense color=grey-4").tooltip("Cartella superiore")
+                ).props("unelevated dense").classes("ytf-btn-action min-h-[38px] px-2.5").tooltip("Cartella superiore")
 
                 self.path_input = (
                     ui.input(value=self.current_path, placeholder="Percorso cartella...")
@@ -245,13 +245,15 @@ class FolderPickerDialog:
                 )
                 self.path_input.on("keydown.enter", lambda: self._navigate(self.path_input.value))
 
-                ui.button("Vai", on_click=lambda: self._navigate(self.path_input.value)).props("unelevated dense color=secondary")
+                ui.button("Vai", on_click=lambda: self._navigate(self.path_input.value)).props("unelevated dense no-caps").classes(
+                    "ytf-btn-action min-h-[38px] px-3"
+                )
 
             # Breadcrumbs
-            self.breadcrumbs_row = ui.row().classes("w-full flex-wrap items-center gap-1 text-xs bg-[#0F1117] px-3 py-1.5 rounded")
+            self.breadcrumbs_row = ui.row().classes("w-full flex-wrap items-center gap-1 text-xs bg-[#07080B] border border-[#232734] px-3 py-1.5 rounded")
 
             # Scrollable folder list
-            self.list_container = ui.scroll_area().classes("w-full h-52 sm:h-64 bg-[#0F1117] rounded border border-gray-800 p-2")
+            self.list_container = ui.scroll_area().classes("w-full h-52 sm:h-64 bg-[#07080B] rounded border border-[#232734] p-2")
 
             # Inline create subfolder
             with ui.row().classes("w-full items-center gap-2 no-wrap"):
@@ -265,16 +267,16 @@ class FolderPickerDialog:
                     "Crea",
                     icon="create_new_folder",
                     on_click=self._handle_create_folder,
-                ).props("outline dense color=amber").classes("min-h-[40px] px-3 shrink-0")
+                ).props("unelevated dense no-caps").classes("ytf-btn-amber min-h-[40px] px-3 shrink-0")
 
             # Footer actions
-            with ui.row().classes("w-full justify-end gap-2 pt-2 border-t border-gray-800 flex-wrap"):
-                ui.button("Annulla", on_click=self.dialog.close).props("flat color=grey-4").classes("min-h-[42px]")
+            with ui.row().classes("w-full justify-end gap-2 pt-2 border-t border-[#232734] flex-wrap"):
+                ui.button("Annulla", on_click=self.dialog.close).props("unelevated no-caps").classes("ytf-btn-action min-h-[42px] px-4")
                 ui.button(
                     "Seleziona cartella",
                     icon="check",
                     on_click=self._confirm_selection,
-                ).props("unelevated color=primary").classes("min-h-[42px] flex-1 sm:flex-initial")
+                ).props("unelevated no-caps color=primary").classes("ytf-btn-primary min-h-[42px] px-4 flex-1 sm:flex-initial")
 
         self._render_view()
 
@@ -361,7 +363,7 @@ class FolderPickerDialog:
                         with (
                             ui.row()
                             .classes(
-                                "w-full items-center gap-2 px-3 py-2.5 min-h-[44px] rounded cursor-pointer hover:bg-[#1E232D] transition-colors"
+                                "w-full items-center gap-2 px-3 py-2.5 min-h-[44px] rounded cursor-pointer border border-transparent hover:bg-[#161B26] hover:border-[#2C3344] transition-colors"
                             )
                             .on("click", lambda _, p=full: self._navigate(p))
                         ):

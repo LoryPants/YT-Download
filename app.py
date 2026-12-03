@@ -682,6 +682,157 @@ async def api_download(
 # NiceGUI Web Application
 # ---------------------------------------------------------------------------
 
+YTFETCH_UI_COLORS: dict[str, str] = {
+    "primary": "#FF4757",
+    "secondary": "#1F2433",
+    "accent": "#FF6B81",
+    "dark": "#0E1015",
+    "dark_page": "#050507",
+    "positive": "#2ED573",
+    "negative": "#FF4757",
+    "warning": "#FFA502",
+    "info": "#3742FA",
+}
+
+YTFETCH_HEAD_HTML = """
+<meta name="theme-color" content="#050507">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<style>
+    html, body {
+        background-color: #050507 !important;
+        overflow-x: hidden;
+        -webkit-tap-highlight-color: transparent;
+    }
+
+    /* Responsive visibility helpers immune to Quasar's `.hidden { display: none !important; }` */
+    .ytf-desktop-flex { display: none !important; }
+    .ytf-desktop-block { display: none !important; }
+    .ytf-desktop-inline { display: none !important; }
+    .ytf-mobile-only { display: flex !important; }
+
+    @media (min-width: 640px) {
+        .ytf-desktop-flex { display: flex !important; }
+        .ytf-desktop-block { display: block !important; }
+        .ytf-desktop-inline { display: inline-flex !important; }
+        .ytf-mobile-only { display: none !important; }
+    }
+
+    /* Segmented toggle controls with crisp gaps, pill borders, and single-line labels */
+    .ytf-segmented {
+        background: #06070A !important;
+        border: 1px solid #2C3344 !important;
+        border-radius: 10px !important;
+        padding: 4px !important;
+        gap: 6px !important;
+        box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.7);
+    }
+    .ytf-segmented .q-btn {
+        border-radius: 7px !important;
+        border: 1px solid #353D50 !important;
+        background: #141824 !important;
+        color: #D1D5DB !important;
+        font-weight: 600 !important;
+        white-space: nowrap !important;
+        min-height: 36px !important;
+        padding: 0 14px !important;
+        transition: all 0.15s ease;
+    }
+    .ytf-segmented .q-btn:hover {
+        background: #1E2434 !important;
+        border-color: #52607D !important;
+        color: #FFFFFF !important;
+    }
+    .ytf-segmented .q-btn.bg-primary {
+        background: #FF4757 !important;
+        border-color: #FF7B89 !important;
+        color: #FFFFFF !important;
+        box-shadow: 0 0 12px rgba(255, 71, 87, 0.42) !important;
+    }
+    .ytf-segmented .q-btn::before {
+        box-shadow: none !important;
+    }
+
+    /* Pronounced, tactile buttons */
+    .ytf-btn-primary {
+        background: #FF4757 !important;
+        border: 1px solid #FF7B89 !important;
+        color: #FFFFFF !important;
+        font-weight: 700 !important;
+        box-shadow: 0 2px 12px rgba(255, 71, 87, 0.35) !important;
+    }
+    .ytf-btn-primary:hover {
+        background: #FF5C6B !important;
+        border-color: #FF99A4 !important;
+    }
+    .ytf-btn-action {
+        background: #171C28 !important;
+        border: 1px solid #3C465C !important;
+        color: #F3F4F6 !important;
+        font-weight: 600 !important;
+    }
+    .ytf-btn-action:hover {
+        background: #22293A !important;
+        border-color: #5A6887 !important;
+    }
+    .ytf-btn-amber {
+        background: #231C0F !important;
+        border: 1px solid #B57E1D !important;
+        color: #FCD34D !important;
+        font-weight: 600 !important;
+    }
+    .ytf-btn-amber:hover {
+        background: #302614 !important;
+        border-color: #D99B29 !important;
+    }
+    .ytf-btn-danger {
+        background: #241016 !important;
+        border: 1px solid #B93848 !important;
+        color: #FF8A96 !important;
+        font-weight: 600 !important;
+    }
+    .ytf-btn-danger:hover {
+        background: #33151E !important;
+        border-color: #E04B5E !important;
+    }
+    .ytf-btn-icon {
+        background: #141824 !important;
+        border: 1px solid #2F3749 !important;
+        color: #E5E7EB !important;
+    }
+    .ytf-btn-icon:hover {
+        background: #1F2536 !important;
+        border-color: #4E5A75 !important;
+    }
+    .ytf-chip {
+        background: #141824 !important;
+        border: 1px solid #353D50 !important;
+        color: #D1D5DB !important;
+        font-weight: 500 !important;
+    }
+    .ytf-chip:hover {
+        background: #1E2434 !important;
+        border-color: #52607D !important;
+    }
+
+    /* Active tab pill + dark recessed outlined inputs */
+    .ytf-tabs .q-tab--active {
+        background: rgba(255, 71, 87, 0.14) !important;
+        border-radius: 6px;
+    }
+    .q-field--outlined .q-field__control {
+        background: #07080B !important;
+    }
+    .q-field--outlined .q-field__control::before {
+        border-color: #343C4F !important;
+    }
+    .q-field--outlined:hover .q-field__control::before {
+        border-color: #505D78 !important;
+    }
+</style>
+"""
+
 
 @ui.page("/login")
 def login_page(client: Client):
@@ -689,33 +840,16 @@ def login_page(client: Client):
     if get_authenticated_user(client.request):
         return RedirectResponse("/", status_code=302)
 
-    ui.colors(
-        primary="#FF4757",
-        secondary="#2F3542",
-        accent="#FF6B81",
-        dark="#181B22",
-        dark_page="#0F1117",
-        positive="#2ED573",
-        negative="#FF4757",
-        warning="#FFA502",
-        info="#3742FA",
-    )
+    ui.colors(**YTFETCH_UI_COLORS)
     ui.dark_mode(True)
-    ui.add_head_html(
-        """
-        <meta name="theme-color" content="#0F1117">
-        <meta name="apple-mobile-web-app-capable" content="yes">
-        <meta name="mobile-web-app-capable" content="yes">
-        <style>html, body { overflow-x: hidden; -webkit-tap-highlight-color: transparent; }</style>
-        """
-    )
-    ui.query("body").classes("bg-[#0F1117] text-gray-100 overflow-x-hidden")
+    ui.add_head_html(YTFETCH_HEAD_HTML)
+    ui.query("body").classes("bg-[#050507] text-gray-100 overflow-x-hidden")
 
     is_local = is_localhost_request(client.request)
     users_exist = has_any_users()
 
     with ui.column().classes("w-full min-h-screen items-center justify-center p-4"):
-        with ui.card().classes("w-full max-w-md bg-[#181B22] border border-gray-800 p-6 gap-4"):
+        with ui.card().classes("w-full max-w-md bg-[#0E1015] border border-[#262B38] shadow-2xl shadow-black/70 p-6 gap-4"):
             with ui.row().classes("items-center gap-2.5"):
                 ui.icon("music_note", color="primary").classes("text-3xl")
                 with ui.column().classes("gap-0"):
@@ -760,7 +894,7 @@ def login_page(client: Client):
 
                 ui.button("Crea account e accedi", icon="person_add", on_click=_do_setup).props(
                     "unelevated color=primary"
-                ).classes("w-full min-h-[44px] font-semibold")
+                ).classes("ytf-btn-primary w-full min-h-[44px]")
             elif not users_exist:
                 with ui.row().classes("items-start gap-2 bg-amber-950/40 border border-amber-700/60 rounded p-3"):
                     ui.icon("lock", color="warning").classes("text-xl shrink-0")
@@ -802,7 +936,7 @@ def login_page(client: Client):
 
                 login_pass.on("keydown.enter", _do_login)
                 ui.button("Accedi", icon="login", on_click=_do_login).props("unelevated color=primary").classes(
-                    "w-full min-h-[44px] font-semibold"
+                    "ytf-btn-primary w-full min-h-[44px]"
                 )
 
 
@@ -822,30 +956,10 @@ def main_page(client: Client):
 
     client_info = _extract_client_info(client.request, client_id=client.id, username=current_user)
     _log_event("CONNECT", client_info, "Sessione UI aperta")
-    ui.colors(
-        primary="#FF4757",
-        secondary="#2F3542",
-        accent="#FF6B81",
-        dark="#181B22",
-        dark_page="#0F1117",
-        positive="#2ED573",
-        negative="#FF4757",
-        warning="#FFA502",
-        info="#3742FA",
-    )
+    ui.colors(**YTFETCH_UI_COLORS)
     ui.dark_mode(True)
-    ui.add_head_html(
-        """
-        <meta name="theme-color" content="#0F1117">
-        <meta name="apple-mobile-web-app-capable" content="yes">
-        <meta name="mobile-web-app-capable" content="yes">
-        <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-        <style>
-            html, body { overflow-x: hidden; -webkit-tap-highlight-color: transparent; }
-        </style>
-        """
-    )
-    ui.query("body").classes("bg-[#0F1117] text-gray-100 overflow-x-hidden")
+    ui.add_head_html(YTFETCH_HEAD_HTML)
+    ui.query("body").classes("bg-[#050507] text-gray-100 overflow-x-hidden")
 
     current_settings = load_settings()
     current_settings.download_dir = clamp_to_music_root(current_settings.download_dir, music_root)
@@ -904,7 +1018,7 @@ def main_page(client: Client):
         if "summary_badge" in ui_refs:
             ui_refs["summary_badge"].set_text(summary)
 
-        delivery_mode = str(state.get("delivery_mode", "local"))
+        delivery_mode = "local" if is_local_admin else str(state.get("delivery_mode", "local"))
         if delivery_mode not in DELIVERY_MODES:
             delivery_mode = "local"
         uses_pc = delivery_mode in ("local", "both")
@@ -999,8 +1113,10 @@ def main_page(client: Client):
                     label,
                     icon="folder" if is_active else "history",
                     on_click=lambda p=norm: _apply_folder(p),
-                ).props(f"{'unelevated' if is_active else 'outline'} dense size=sm color={'primary' if is_active else 'grey-5'}")
-                btn.tooltip(norm).classes("text-xs")
+                ).props("unelevated dense no-caps size=sm").classes(
+                    f"text-xs px-2.5 {'ytf-btn-primary' if is_active else 'ytf-chip'}"
+                )
+                btn.tooltip(norm)
 
     def _render_history() -> None:
         container = ui_refs.get("history_container")
@@ -1014,7 +1130,7 @@ def main_page(client: Client):
 
         with container:
             if not history_snapshot:
-                with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-8 items-center text-center"):
+                with ui.card().classes("w-full bg-[#0E1015] border border-[#262B38] shadow-lg shadow-black/60 p-8 items-center text-center"):
                     ui.icon("history", color="grey").classes("text-4xl mb-2")
                     ui.label("Nessun download registrato.").classes("text-gray-400 text-sm")
                 return
@@ -1028,7 +1144,7 @@ def main_page(client: Client):
                 else:
                     icon_name, icon_color = "error", "negative"
 
-                with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-3.5"):
+                with ui.card().classes("w-full bg-[#0E1015] border border-[#262B38] shadow-lg shadow-black/60 p-3.5"):
                     with ui.row().classes("w-full items-center justify-between gap-3 no-wrap"):
                         with ui.row().classes("items-center gap-3 min-w-0 flex-1"):
                             ui.icon(icon_name, color=icon_color).classes("text-2xl shrink-0")
@@ -1042,19 +1158,19 @@ def main_page(client: Client):
                                 if item.get("error"):
                                     ui.label(item["error"]).classes("text-xs text-red-400 truncate w-full")
 
-                        with ui.row().classes("items-center gap-1 shrink-0"):
+                        with ui.row().classes("items-center gap-1.5 shrink-0"):
                             tok = item.get("download_token")
                             fname = item.get("download_filename")
                             if tok and tok in active_tokens:
                                 ui.button(
                                     icon="download",
                                     on_click=lambda t=tok, f=fname: ui.download(f"/api/file/{t}", filename=f),
-                                ).props("flat round size=md color=primary").tooltip("Scarica sul dispositivo")
+                                ).props("unelevated round size=sm").classes("ytf-btn-primary").tooltip("Scarica sul dispositivo")
                             if item.get("delivery_mode", "local") != "client":
                                 ui.button(
                                     icon="folder_open",
                                     on_click=lambda p=item["download_dir"]: _notify_open_folder(p),
-                                ).props("flat round size=md color=grey-4").tooltip("Apri cartella")
+                                ).props("unelevated round size=sm").classes("ytf-btn-icon").tooltip("Apri cartella")
 
     def _notify_open_folder(path: str) -> None:
         ok, msg = _open_folder_in_explorer(path)
@@ -1063,7 +1179,7 @@ def main_page(client: Client):
     # -----------------------------------------------------------------------
     # LAN Info Dialog
     # -----------------------------------------------------------------------
-    with ui.dialog() as lan_dialog, ui.card().classes("bg-[#181B22] border border-gray-700 p-5 max-w-md w-full gap-3"):
+    with ui.dialog() as lan_dialog, ui.card().classes("bg-[#0E1015] border border-[#2C3344] shadow-2xl shadow-black/80 p-5 max-w-md w-full gap-3"):
         with ui.row().classes("w-full items-center justify-between"):
             with ui.row().classes("items-center gap-2"):
                 ui.icon("wifi", color="primary").classes("text-2xl")
@@ -1075,31 +1191,31 @@ def main_page(client: Client):
         ui.label("Endpoint API per automazioni / scorciatoie iOS & Android:").classes("text-xs text-gray-400 mt-1")
         ui.code(f"http://{lan_ip}:5000/download?url=URL_YOUTUBE").classes("w-full text-xs")
         with ui.row().classes("w-full justify-end"):
-            ui.button("Chiudi", on_click=lan_dialog.close).props("unelevated color=primary")
+            ui.button("Chiudi", on_click=lan_dialog.close).props("unelevated no-caps color=primary").classes("ytf-btn-primary px-4")
 
     # -----------------------------------------------------------------------
     # Header
     # -----------------------------------------------------------------------
-    with ui.header().classes("bg-[#14171F] border-b border-gray-800 px-3 sm:px-4 py-2 sm:py-2.5"):
+    with ui.header().classes("bg-[#08090C] border-b border-[#232734] px-3 sm:px-4 py-2 sm:py-2.5"):
         with ui.row().classes("w-full max-w-5xl mx-auto items-center justify-between gap-2 no-wrap"):
             with ui.row().classes("items-center gap-2 min-w-0"):
                 ui.icon("music_note", color="primary").classes("text-2xl sm:text-3xl shrink-0")
                 with ui.column().classes("gap-0 min-w-0"):
                     ui.label("ytFetch").classes("text-base sm:text-lg font-bold tracking-tight text-white leading-tight")
-                    ui.label("YouTube Audio Downloader").classes("hidden sm:block text-[11px] text-gray-400 leading-tight")
+                    ui.label("YouTube Audio Downloader").classes("ytf-desktop-block text-[11px] text-gray-400 leading-tight")
 
             with ui.row().classes("items-center gap-1.5 sm:gap-2 shrink-0"):
                 ui_refs["header_folder_btn"] = ui.button(
                     os.path.basename(os.path.normpath(state["download_dir"])) or state["download_dir"],
                     icon="folder",
                     on_click=_open_folder_picker,
-                ).props("outline dense no-caps size=sm color=grey-4").classes("max-w-[130px] sm:max-w-[220px] truncate")
+                ).props("unelevated dense no-caps size=sm").classes("ytf-btn-action max-w-[130px] sm:max-w-[220px] truncate px-2.5")
 
-                ui.button(icon="wifi", on_click=lan_dialog.open).props("flat round size=md color=grey-4").tooltip(
+                ui.button(icon="wifi", on_click=lan_dialog.open).props("unelevated round size=sm").classes("ytf-btn-icon").tooltip(
                     f"Accesso rete: http://{lan_ip}:5000"
                 )
 
-                ui.badge(current_user, color="secondary").classes("hidden sm:inline-flex text-xs px-2.5 py-1")
+                ui.badge(current_user, color="secondary").classes("ytf-desktop-inline text-xs px-2.5 py-1 border border-[#353D50]")
 
                 async def _do_logout() -> None:
                     await ui.run_javascript(
@@ -1107,7 +1223,7 @@ def main_page(client: Client):
                         timeout=5.0,
                     )
 
-                ui.button(icon="logout", on_click=_do_logout).props("flat round size=md color=grey-4").tooltip(
+                ui.button(icon="logout", on_click=_do_logout).props("unelevated round size=sm").classes("ytf-btn-icon").tooltip(
                     f"Esci ({current_user})"
                 )
 
@@ -1127,7 +1243,7 @@ def main_page(client: Client):
         with (
             ui.tabs(on_change=lambda e: _on_tab_changed(e.value))
             .props("align=justify indicator-color=primary active-color=primary")
-            .classes("hidden sm:flex w-full bg-[#181B22] rounded-lg border border-gray-800") as desktop_tabs
+            .classes("ytf-desktop-flex ytf-tabs w-full bg-[#0E1015] rounded-lg border border-[#262B38] p-1 shadow-lg shadow-black/60") as desktop_tabs
         ):
             ui.tab("download", label="Download", icon="download")
             ui.tab("player", label="Player", icon="play_circle")
@@ -1142,7 +1258,7 @@ def main_page(client: Client):
             # ===============================================================
             with ui.tab_panel("download").classes("p-0 gap-3 sm:gap-4 flex flex-col"):
                 # 1. URL Input Card
-                with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-4 sm:p-5 gap-3"):
+                with ui.card().classes("w-full bg-[#0E1015] border border-[#262B38] shadow-lg shadow-black/60 p-4 sm:p-5 gap-3"):
                     ui.label("Link YouTube o YouTube Music").classes("text-sm font-semibold text-gray-200")
                     with ui.element("div").classes("w-full flex flex-col sm:flex-row items-stretch sm:items-center gap-2"):
                         url_input = (
@@ -1167,21 +1283,21 @@ def main_page(client: Client):
                             ui.button(
                                 icon="content_paste",
                                 on_click=_paste_from_clipboard,
-                            ).props("outline color=grey-4").classes("min-h-[44px] px-3").tooltip("Incolla dagli appunti")
+                            ).props("unelevated no-caps").classes("ytf-btn-action min-h-[44px] px-3").tooltip("Incolla dagli appunti")
                             preview_btn = (
                                 ui.button("Anteprima", icon="search")
-                                .props("outline color=grey-4")
-                                .classes("flex-1 sm:flex-initial min-h-[44px]")
+                                .props("unelevated no-caps")
+                                .classes("ytf-btn-action flex-1 sm:flex-initial min-h-[44px] px-4")
                             )
                             download_btn = (
                                 ui.button("Scarica Audio", icon="download")
-                                .props("unelevated color=primary")
-                                .classes("flex-1 sm:flex-initial min-h-[44px] font-semibold")
+                                .props("unelevated no-caps color=primary")
+                                .classes("ytf-btn-primary flex-1 sm:flex-initial min-h-[44px] px-5")
                             )
 
                     # Quick controls bar
                     with ui.element("div").classes(
-                        "w-full flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 pt-2 border-t border-gray-800"
+                        "w-full flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 pt-3 border-t border-[#232734]"
                     ):
                         def _on_quick_mode_change(e: Any) -> None:
                             is_pl = e.value == "playlist"
@@ -1195,8 +1311,8 @@ def main_page(client: Client):
                                 value="playlist" if state["download_playlist"] else "single",
                                 on_change=_on_quick_mode_change,
                             )
-                            .props("spread dense no-caps unelevated toggle-color=primary color=grey-9")
-                            .classes("w-full sm:w-auto")
+                            .props("dense no-caps unelevated toggle-color=primary")
+                            .classes("ytf-segmented w-full sm:w-auto")
                         )
 
                         with ui.row().classes("w-full sm:w-auto items-center justify-between sm:justify-end gap-3 flex-wrap"):
@@ -1210,43 +1326,55 @@ def main_page(client: Client):
                                 ).props("dense color=primary")
 
                             with ui.row().classes("items-center gap-2"):
-                                ui_refs["summary_badge"] = ui.badge("MP3 · 192 kbps", color="secondary").classes("text-xs px-2.5 py-1")
+                                ui_refs["summary_badge"] = ui.badge("MP3 · 192 kbps", color="secondary").classes(
+                                    "text-xs px-2.5 py-1 border border-[#353D50]"
+                                )
                                 ui.button(
                                     "Impostazioni",
                                     icon="tune",
                                     on_click=lambda: nav_state.update({"tab": "settings"}),
-                                ).props("flat dense no-caps size=sm color=primary")
+                                ).props("unelevated dense no-caps size=sm").classes("ytf-btn-action px-3")
 
                     # Runtime delivery mode selector
                     with ui.element("div").classes(
-                        "w-full flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pt-2 border-t border-gray-800"
+                        "w-full flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pt-3 border-t border-[#232734]"
                     ):
                         with ui.row().classes("items-center gap-2"):
                             ui.icon("devices", color="primary").classes("text-lg")
                             ui.label("Destinazione file:").classes("text-xs font-medium text-gray-300")
 
-                        def _on_delivery_mode_change(e: Any) -> None:
-                            new_mode = str(e.value or "local")
-                            if new_mode in DELIVERY_MODES and state.get("delivery_mode") != new_mode:
-                                state["delivery_mode"] = new_mode
-                                _persist_state()
+                        if is_local_admin:
+                            with ui.element("div").classes(
+                                "inline-flex items-center bg-[#06070A] border border-[#2C3344] rounded-[10px] p-1 w-fit"
+                            ):
+                                with ui.row().classes(
+                                    "items-center gap-1.5 bg-[#FF4757] text-white border border-[#FF7B89] rounded-[7px] px-3.5 py-1.5 text-xs font-semibold shadow-[0_0_12px_rgba(255,71,87,0.42)] whitespace-nowrap"
+                                ):
+                                    ui.icon("computer").classes("text-sm")
+                                    ui.label("Su questo PC").classes("text-xs font-semibold text-white whitespace-nowrap")
+                        else:
+                            def _on_delivery_mode_change(e: Any) -> None:
+                                new_mode = str(e.value or "local")
+                                if new_mode in DELIVERY_MODES and state.get("delivery_mode") != new_mode:
+                                    state["delivery_mode"] = new_mode
+                                    _persist_state()
 
-                        ui_refs["delivery_toggle"] = (
-                            ui.toggle(
-                                {
-                                    "local": "Su PC",
-                                    "client": "Questo device",
-                                    "both": "Entrambi",
-                                },
-                                value=state.get("delivery_mode", "local"),
-                                on_change=_on_delivery_mode_change,
+                            ui_refs["delivery_toggle"] = (
+                                ui.toggle(
+                                    {
+                                        "local": "Su PC",
+                                        "client": "Questo device",
+                                        "both": "Entrambi",
+                                    },
+                                    value=state.get("delivery_mode", "local"),
+                                    on_change=_on_delivery_mode_change,
+                                )
+                                .props("dense no-caps unelevated toggle-color=primary")
+                                .classes("ytf-segmented w-full sm:w-auto")
                             )
-                            .props("spread dense no-caps unelevated toggle-color=primary color=grey-9")
-                            .classes("w-full sm:w-auto")
-                        )
 
                 # 2. Destination Folder Card (visible for local / both)
-                folder_card = ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-4 gap-3")
+                folder_card = ui.card().classes("w-full bg-[#0E1015] border border-[#262B38] shadow-lg shadow-black/60 p-4 gap-3")
                 ui_refs["folder_card"] = folder_card
                 with folder_card:
                     with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
@@ -1259,12 +1387,12 @@ def main_page(client: Client):
                                     "Finestra Windows",
                                     icon="desktop_windows",
                                     on_click=_open_native_folder_picker,
-                                ).props("outline dense size=sm color=amber").classes("hidden sm:inline-flex").tooltip(
+                                ).props("unelevated dense no-caps size=sm").classes("ytf-desktop-inline ytf-btn-amber min-h-[36px] px-3").tooltip(
                                     "Apri selettore cartelle nativo di Windows"
                                 )
                             ui.button("Sfoglia...", icon="drive_folder_upload", on_click=_open_folder_picker).props(
-                                "unelevated dense size=sm color=secondary"
-                            ).classes("min-h-[36px] px-3")
+                                "unelevated dense no-caps size=sm"
+                            ).classes("ytf-btn-action min-h-[36px] px-3")
 
                     with ui.element("div").classes("w-full flex flex-col sm:flex-row items-stretch sm:items-center gap-2"):
                         folder_input = (
@@ -1284,7 +1412,7 @@ def main_page(client: Client):
                                     ui.clipboard.write(state["download_dir"]),
                                     ui.notify("Percorso copiato negli appunti", type="info"),
                                 ),
-                            ).props("outline dense no-caps color=grey-4").classes("flex-1 sm:flex-initial min-h-[40px] px-3").tooltip(
+                            ).props("unelevated dense no-caps").classes("ytf-btn-action flex-1 sm:flex-initial min-h-[40px] px-3").tooltip(
                                 "Copia percorso"
                             )
 
@@ -1292,13 +1420,13 @@ def main_page(client: Client):
                                 "Apri",
                                 icon="open_in_new",
                                 on_click=lambda: _notify_open_folder(state["download_dir"]),
-                            ).props("outline dense no-caps color=grey-4").classes("flex-1 sm:flex-initial min-h-[40px] px-3").tooltip(
+                            ).props("unelevated dense no-caps").classes("ytf-btn-action flex-1 sm:flex-initial min-h-[40px] px-3").tooltip(
                                 "Apri in Esplora File"
                             )
 
                     ui_refs["recent_dirs_row"] = ui.row().classes("w-full flex-wrap items-center gap-1.5")
 
-                client_only_card = ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-4")
+                client_only_card = ui.card().classes("w-full bg-[#0E1015] border border-[#262B38] shadow-lg shadow-black/60 p-4")
                 ui_refs["client_only_card"] = client_only_card
                 client_only_card.set_visibility(False)
                 with client_only_card:
@@ -1311,17 +1439,17 @@ def main_page(client: Client):
                             ).classes("text-xs text-gray-400")
 
                 # 3. Preview Card (hidden until fetched)
-                preview_card = ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-4 gap-3")
+                preview_card = ui.card().classes("w-full bg-[#0E1015] border border-[#262B38] shadow-lg shadow-black/60 p-4 gap-3")
                 preview_card.set_visibility(False)
                 with preview_card:
                     with ui.element("div").classes("w-full flex flex-col sm:flex-row items-start gap-3 sm:gap-4"):
-                        preview_thumb = ui.image().classes("w-full sm:w-44 h-44 sm:h-28 object-cover rounded-lg bg-[#0F1117]")
+                        preview_thumb = ui.image().classes("w-full sm:w-44 h-44 sm:h-28 object-cover rounded-lg bg-[#07080B]")
                         with ui.column().classes("w-full sm:flex-1 gap-1.5 min-w-0"):
                             preview_title = ui.label("").classes("text-base font-semibold text-white leading-snug break-words")
                             preview_meta = ui.label("").classes("text-xs text-gray-400")
                             with ui.row().classes("items-center gap-2 flex-wrap"):
                                 preview_type_badge = ui.badge("", color="primary").classes("text-xs")
-                                preview_count_badge = ui.badge("", color="secondary").classes("text-xs")
+                                preview_count_badge = ui.badge("", color="secondary").classes("text-xs border border-[#353D50]")
 
                     playlist_hint_banner = ui.element("div").classes(
                         "w-full flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 bg-amber-950/40 border border-amber-700/60 rounded px-3 py-2"
@@ -1340,32 +1468,32 @@ def main_page(client: Client):
                             asyncio.create_task(run_preview())
 
                         ui.button("Passa a Playlist", on_click=_switch_to_playlist_and_preview).props(
-                            "unelevated dense size=sm color=warning text-color=black"
-                        ).classes("w-full sm:w-auto min-h-[36px]")
+                            "unelevated dense no-caps size=sm color=warning text-color=black"
+                        ).classes("w-full sm:w-auto min-h-[36px] font-semibold")
 
                     playlist_entries_exp = ui.expansion("Brani rilevati nella playlist", icon="queue_music").classes(
-                        "w-full bg-[#0F1117] rounded border border-gray-800 text-sm"
+                        "w-full bg-[#07080B] rounded border border-[#232734] text-sm"
                     )
                     playlist_entries_exp.set_visibility(False)
                     with playlist_entries_exp:
                         playlist_entries_col = ui.column().classes("w-full gap-1 p-2 max-h-56 overflow-y-auto")
 
                 # 4. Live Progress & Result Card
-                progress_card = ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-4 gap-3")
+                progress_card = ui.card().classes("w-full bg-[#0E1015] border border-[#262B38] shadow-lg shadow-black/60 p-4 gap-3")
                 progress_card.set_visibility(False)
                 with progress_card:
                     with ui.row().classes("w-full items-center justify-between gap-2"):
                         with ui.column().classes("gap-0.5 min-w-0 flex-1"):
                             progress_status_lbl = ui.label("In attesa...").classes("text-xs uppercase tracking-wider text-primary font-semibold")
                             progress_title_lbl = ui.label("").classes("text-sm font-medium text-white truncate w-full")
-                        cancel_btn = ui.button("Annulla", icon="stop").props("outline dense color=negative").classes("min-h-[36px] px-3")
+                        cancel_btn = ui.button("Annulla", icon="stop").props("unelevated dense no-caps").classes("ytf-btn-danger min-h-[36px] px-3")
 
                     progress_bar = ui.linear_progress(value=0.0, size="10px", show_value=False, color="primary").props("rounded")
                     with ui.row().classes("w-full items-center justify-between gap-2 text-xs text-gray-400 flex-wrap"):
                         progress_track_lbl = ui.label("")
                         progress_stats_lbl = ui.label("")
 
-                result_banner = ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-4 gap-2")
+                result_banner = ui.card().classes("w-full bg-[#0E1015] border border-[#262B38] shadow-lg shadow-black/60 p-4 gap-2")
                 result_banner.set_visibility(False)
                 with result_banner:
                     with ui.element("div").classes("w-full flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3"):
@@ -1388,8 +1516,8 @@ def main_page(client: Client):
                                         else None
                                     ),
                                 )
-                                .props("unelevated dense color=primary")
-                                .classes("w-full sm:w-auto min-h-[42px] px-4")
+                                .props("unelevated dense no-caps color=primary")
+                                .classes("ytf-btn-primary w-full sm:w-auto min-h-[42px] px-4")
                             )
                             result_download_btn.set_visibility(False)
                             result_open_btn = (
@@ -1398,8 +1526,8 @@ def main_page(client: Client):
                                     icon="folder_open",
                                     on_click=lambda: _notify_open_folder(runtime_state.get("last_saved_dir") or state["download_dir"]),
                                 )
-                                .props("unelevated dense color=positive text-color=black")
-                                .classes("w-full sm:w-auto min-h-[42px] px-4")
+                                .props("unelevated dense no-caps color=positive text-color=black")
+                                .classes("w-full sm:w-auto min-h-[42px] px-4 font-semibold")
                             )
 
             # ===============================================================
@@ -1408,7 +1536,7 @@ def main_page(client: Client):
             with ui.tab_panel("settings").classes("p-0 gap-4 flex flex-col"):
                 with ui.element("div").classes("w-full grid grid-cols-1 md:grid-cols-2 gap-3 sm:gap-4"):
                     # Card A: Audio & Formato
-                    with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-5 gap-3"):
+                    with ui.card().classes("w-full bg-[#0E1015] border border-[#262B38] shadow-lg shadow-black/60 p-5 gap-3"):
                         with ui.row().classes("items-center gap-2"):
                             ui.icon("graphic_eq", color="primary").classes("text-xl")
                             ui.label("Audio & Formato").classes("text-base font-semibold text-white")
@@ -1435,15 +1563,23 @@ def main_page(client: Client):
                             "I formati lossless (FLAC/WAV) mantengono la massima qualità senza bitrate fisso."
                         ).classes("text-xs text-amber-400")
 
-                        ui.select(
-                            DELIVERY_MODES,
-                            label="Modalità consegna file",
-                        ).bind_value(state, "delivery_mode").on(
-                            "update:model-value", lambda _: _persist_state()
-                        ).props("outlined dense dark").classes("w-full")
+                        if is_local_admin:
+                            ui.select(
+                                {"local": "Su questo PC"},
+                                value="local",
+                                label="Modalità consegna file",
+                            ).props("outlined dense dark disable").classes("w-full")
+                            ui.label("Da localhost i file vengono sempre salvati su questo PC.").classes("text-xs text-gray-400")
+                        else:
+                            ui.select(
+                                DELIVERY_MODES,
+                                label="Modalità consegna file",
+                            ).bind_value(state, "delivery_mode").on(
+                                "update:model-value", lambda _: _persist_state()
+                            ).props("outlined dense dark").classes("w-full")
 
                     # Card B: Playlist & Mix
-                    with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-5 gap-3"):
+                    with ui.card().classes("w-full bg-[#0E1015] border border-[#262B38] shadow-lg shadow-black/60 p-5 gap-3"):
                         with ui.row().classes("items-center gap-2"):
                             ui.icon("playlist_play", color="primary").classes("text-xl")
                             ui.label("Playlist & Mix").classes("text-base font-semibold text-white")
@@ -1473,7 +1609,7 @@ def main_page(client: Client):
                         )
 
                     # Card C: Metadati & Copertina
-                    with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-5 gap-3"):
+                    with ui.card().classes("w-full bg-[#0E1015] border border-[#262B38] shadow-lg shadow-black/60 p-5 gap-3"):
                         with ui.row().classes("items-center gap-2"):
                             ui.icon("album", color="primary").classes("text-xl")
                             ui.label("Metadati & Copertina").classes("text-base font-semibold text-white")
@@ -1501,7 +1637,7 @@ def main_page(client: Client):
                         ).classes("text-xs text-amber-400")
 
                     # Card D: File & Rete (yt-dlp)
-                    with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-5 gap-3"):
+                    with ui.card().classes("w-full bg-[#0E1015] border border-[#262B38] shadow-lg shadow-black/60 p-5 gap-3"):
                         with ui.row().classes("items-center gap-2"):
                             ui.icon("settings_ethernet", color="primary").classes("text-xl")
                             ui.label("File & Rete (yt-dlp)").classes("text-base font-semibold text-white")
@@ -1571,7 +1707,7 @@ def main_page(client: Client):
 
                 # Reset / Auto-save footer
                 with ui.element("div").classes(
-                    "w-full flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 bg-[#181B22] border border-gray-800 rounded-lg px-4 py-3"
+                    "w-full flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 bg-[#0E1015] border border-[#262B38] shadow-lg shadow-black/60 rounded-lg px-4 py-3"
                 ):
                     with ui.row().classes("items-center gap-2"):
                         ui.icon("cloud_done", color="positive").classes("text-lg shrink-0")
@@ -1587,11 +1723,11 @@ def main_page(client: Client):
                         ui.notify("Impostazioni ripristinate ai valori predefiniti.", type="info")
 
                     ui.button("Ripristina predefiniti", icon="restart_alt", on_click=_handle_reset).props(
-                        "outline dense color=warning"
-                    ).classes("w-full sm:w-auto min-h-[38px]")
+                        "unelevated dense no-caps"
+                    ).classes("ytf-btn-amber w-full sm:w-auto min-h-[38px] px-3")
 
                 if is_local_admin:
-                    with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-5 gap-3"):
+                    with ui.card().classes("w-full bg-[#0E1015] border border-[#262B38] shadow-lg shadow-black/60 p-5 gap-3"):
                         with ui.row().classes("items-center justify-between gap-2 flex-wrap"):
                             with ui.row().classes("items-center gap-2"):
                                 ui.icon("manage_accounts", color="primary").classes("text-xl")
@@ -1608,7 +1744,7 @@ def main_page(client: Client):
                                     uname = u_info["username"]
                                     is_self = uname.casefold() == current_user.casefold()
                                     with ui.row().classes(
-                                        "w-full items-center justify-between gap-2 px-3 py-2 rounded bg-[#0F1117] border border-gray-800"
+                                        "w-full items-center justify-between gap-2 px-3 py-2 rounded bg-[#07080B] border border-[#232734]"
                                     ):
                                         with ui.row().classes("items-center gap-2 min-w-0"):
                                             ui.icon("person", color="primary" if is_self else "grey").classes("text-lg")
@@ -1631,7 +1767,7 @@ def main_page(client: Client):
                                 _log_event("USER-DEL", client_info, f"Eliminato utente '{target_user}'")
                                 _render_users_mgmt()
 
-                        with ui.element("div").classes("w-full flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-2 border-t border-gray-800"):
+                        with ui.element("div").classes("w-full flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-2 border-t border-[#232734]"):
                             new_uname_input = ui.input("Nuovo username").props("outlined dense dark").classes("w-full sm:flex-1")
                             new_pass_input = ui.input("Password", password=True, password_toggle_button=True).props(
                                 "outlined dense dark"
@@ -1649,8 +1785,8 @@ def main_page(client: Client):
                                     _render_users_mgmt()
 
                             ui.button("Crea utente", icon="person_add", on_click=_create_user_action).props(
-                                "unelevated dense color=primary"
-                            ).classes("min-h-[40px] px-4")
+                                "unelevated dense no-caps color=primary"
+                            ).classes("ytf-btn-primary min-h-[40px] px-4")
 
                         _render_users_mgmt()
 
@@ -1669,8 +1805,8 @@ def main_page(client: Client):
                         ui.notify("Cronologia svuotata.", type="info")
 
                     ui.button("Svuota cronologia", icon="delete_sweep", on_click=_clear_history).props(
-                        "outline dense size=sm color=grey-4"
-                    ).classes("min-h-[36px]")
+                        "unelevated dense no-caps size=sm"
+                    ).classes("ytf-btn-action min-h-[36px] px-3")
 
                 ui_refs["history_container"] = ui.column().classes("w-full gap-2")
 
@@ -1831,20 +1967,20 @@ def main_page(client: Client):
 
                 # Queue Modal Dialog
                 with ui.dialog() as queue_dialog, ui.card().classes(
-                    "w-[95vw] sm:w-full max-w-xl max-h-[85vh] bg-[#181B22] border border-gray-700 p-4 gap-3"
+                    "w-[95vw] sm:w-full max-w-xl max-h-[85vh] bg-[#0E1015] border border-[#2C3344] shadow-2xl shadow-black/80 p-4 gap-3"
                 ):
                     with ui.row().classes("w-full items-center justify-between"):
                         with ui.row().classes("items-center gap-2"):
                             ui.icon("queue_music", color="primary").classes("text-2xl")
                             ui.label("Coda di riproduzione").classes("text-base sm:text-lg font-semibold text-white")
                         with ui.row().classes("items-center gap-1"):
-                            ui.button("Svuota", on_click=lambda: _clear_queue()).props("flat dense size=sm color=negative")
+                            ui.button("Svuota", on_click=lambda: _clear_queue()).props("unelevated dense no-caps size=sm").classes("ytf-btn-danger px-2.5")
                             ui.button(icon="close", on_click=queue_dialog.close).props("flat round dense color=grey")
 
-                    queue_scroll = ui.scroll_area().classes("w-full h-80 bg-[#0F1117] rounded border border-gray-800 p-2")
+                    queue_scroll = ui.scroll_area().classes("w-full h-80 bg-[#07080B] rounded border border-[#232734] p-2")
 
                 # 1. Player Folder Card
-                with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-4 gap-3"):
+                with ui.card().classes("w-full bg-[#0E1015] border border-[#262B38] shadow-lg shadow-black/60 p-4 gap-3"):
                     with ui.row().classes("w-full items-center justify-between gap-2 flex-wrap"):
                         with ui.row().classes("items-center gap-2 min-w-0"):
                             ui.icon("library_music", color="primary").classes("text-xl shrink-0")
@@ -1855,27 +1991,27 @@ def main_page(client: Client):
                                     "Finestra Windows",
                                     icon="desktop_windows",
                                     on_click=lambda: asyncio.create_task(_pick_player_folder_native()),
-                                ).props("outline dense size=sm color=amber").classes("hidden sm:inline-flex")
+                                ).props("unelevated dense no-caps size=sm").classes("ytf-desktop-inline ytf-btn-amber min-h-[36px] px-3")
                             ui.button(
                                 "Cambia cartella",
                                 icon="drive_folder_upload",
                                 on_click=lambda: _open_player_folder_picker(),
-                            ).props("unelevated dense size=sm color=secondary").classes("min-h-[36px] px-3")
+                            ).props("unelevated dense no-caps size=sm").classes("ytf-btn-action min-h-[36px] px-3")
                             ui.button(
                                 icon="refresh",
                                 on_click=lambda: asyncio.create_task(_scan_player_library(force=True)),
-                            ).props("outline dense size=sm color=grey-4").classes("min-h-[36px]").tooltip("Aggiorna libreria")
+                            ).props("unelevated dense no-caps size=sm").classes("ytf-btn-action min-h-[36px] px-2.5").tooltip("Aggiorna libreria")
 
                     with ui.element("div").classes("w-full flex flex-col sm:flex-row sm:items-center justify-between gap-2"):
                         player_folder_lbl = ui.label(p_pref["player_dir"]).classes(
-                            "text-xs text-gray-300 bg-[#0F1117] border border-gray-800 rounded px-3 py-2 break-all flex-1"
+                            "text-xs text-gray-300 bg-[#07080B] border border-[#232734] rounded px-3 py-2 break-all flex-1"
                         )
                         with ui.row().classes("items-center justify-between sm:justify-end gap-3"):
                             ui.button(
                                 "Cartella download",
                                 icon="download_done",
                                 on_click=lambda: asyncio.create_task(_set_player_folder(state["download_dir"])),
-                            ).props("flat dense no-caps size=sm color=primary")
+                            ).props("unelevated dense no-caps size=sm").classes("ytf-btn-action px-2.5")
                             ui.switch("Sottocartelle").bind_value(p_pref, "recursive").on(
                                 "update:model-value",
                                 lambda _: (_save_player_prefs(), asyncio.create_task(_scan_player_library(force=True))),
@@ -1884,10 +2020,10 @@ def main_page(client: Client):
                     player_recent_row = ui.row().classes("w-full flex-wrap items-center gap-1.5")
 
                 # 2. Now Playing Card
-                with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-4 gap-3"):
+                with ui.card().classes("w-full bg-[#0E1015] border border-[#262B38] shadow-lg shadow-black/60 p-4 gap-3"):
                     with ui.element("div").classes("w-full flex flex-col sm:flex-row items-center gap-3 sm:gap-4"):
                         with ui.element("div").classes(
-                            "w-28 h-28 sm:w-24 sm:h-24 rounded-xl bg-[#0F1117] border border-gray-800 flex items-center justify-center overflow-hidden shrink-0"
+                            "w-28 h-28 sm:w-24 sm:h-24 rounded-xl bg-[#07080B] border border-[#232734] flex items-center justify-center overflow-hidden shrink-0"
                         ):
                             np_art_img = ui.image().classes("w-full h-full object-cover")
                             np_art_img.set_visibility(False)
@@ -1903,13 +2039,14 @@ def main_page(client: Client):
                             with ui.row().classes("items-center gap-2 mt-1"):
                                 np_fav_btn = (
                                     ui.button(icon="favorite_border", on_click=lambda: _toggle_current_favorite())
-                                    .props("flat round size=md color=grey-4")
+                                    .props("unelevated round size=sm")
+                                    .classes("ytf-btn-icon")
                                     .tooltip("Preferito")
                                 )
                                 np_queue_btn = (
                                     ui.button("Coda (0)", icon="queue_music", on_click=lambda: _open_queue_dialog())
-                                    .props("outline dense no-caps size=sm color=grey-4")
-                                    .classes("px-2.5")
+                                    .props("unelevated dense no-caps size=sm")
+                                    .classes("ytf-btn-action px-3")
                                 )
 
                     # Native HTML5 Audio + Client-side Seek Bar (zero server polling)
@@ -1918,7 +2055,7 @@ def main_page(client: Client):
                         <div class="w-full flex flex-col gap-1.5">
                             <audio id="ytfetch-audio" preload="metadata" style="display:none;"></audio>
                             <input id="ytfetch-seek" type="range" min="0" max="1000" value="0" disabled
-                                class="w-full accent-[#FF4757] cursor-pointer h-2 bg-gray-800 rounded-lg" />
+                                class="w-full accent-[#FF4757] cursor-pointer h-2 bg-[#141824] rounded-lg" />
                             <div class="w-full flex justify-between text-xs text-gray-400 font-mono">
                                 <span id="ytfetch-time-cur">00:00</span>
                                 <span id="ytfetch-time-dur">00:00</span>
@@ -1929,39 +2066,41 @@ def main_page(client: Client):
                     ).classes("w-full")
 
                     # Playback Controls Row (mirrors mobilePlayer)
-                    with ui.row().classes("w-full items-center justify-between sm:justify-center gap-1 sm:gap-3 pt-1 no-wrap"):
+                    with ui.row().classes("w-full items-center justify-between sm:justify-center gap-1.5 sm:gap-3 pt-1 no-wrap"):
                         np_shuffle_btn = (
                             ui.button(icon="shuffle", on_click=lambda: _toggle_shuffle())
-                            .props("flat round size=md color=grey-5")
+                            .props("unelevated round size=sm")
+                            .classes("ytf-btn-icon")
                             .tooltip("Casuale")
                         )
                         ui.button(
                             icon="replay_10",
                             on_click=lambda: ui.run_javascript("window.ytfPlayer && window.ytfPlayer.seekDelta(-10)"),
-                        ).props("flat round size=md color=grey-3").tooltip("-10s")
+                        ).props("unelevated round size=sm").classes("ytf-btn-icon").tooltip("-10s")
                         ui.button(icon="skip_previous", on_click=lambda: _prev_track()).props(
-                            "flat round size=lg color=white"
-                        ).tooltip("Precedente")
+                            "unelevated round size=md"
+                        ).classes("ytf-btn-icon").tooltip("Precedente")
                         np_play_btn = (
                             ui.button(icon="play_arrow", on_click=lambda: _toggle_play_pause())
                             .props("round unelevated size=lg color=primary")
-                            .classes("min-w-[52px] min-h-[52px]")
+                            .classes("ytf-btn-primary min-w-[52px] min-h-[52px]")
                         )
                         ui.button(icon="skip_next", on_click=lambda: _next_track(auto_advance=False)).props(
-                            "flat round size=lg color=white"
-                        ).tooltip("Successivo")
+                            "unelevated round size=md"
+                        ).classes("ytf-btn-icon").tooltip("Successivo")
                         ui.button(
                             icon="forward_10",
                             on_click=lambda: ui.run_javascript("window.ytfPlayer && window.ytfPlayer.seekDelta(10)"),
-                        ).props("flat round size=md color=grey-3").tooltip("+10s")
+                        ).props("unelevated round size=sm").classes("ytf-btn-icon").tooltip("+10s")
                         np_repeat_btn = (
                             ui.button(icon="repeat", on_click=lambda: _cycle_repeat())
-                            .props("flat round size=md color=grey-5")
+                            .props("unelevated round size=sm")
+                            .classes("ytf-btn-icon")
                             .tooltip("Ripeti")
                         )
 
                     # Desktop volume control
-                    with ui.row().classes("hidden sm:flex w-full items-center justify-end gap-2"):
+                    with ui.row().classes("ytf-desktop-flex w-full items-center justify-end gap-2"):
                         ui.icon("volume_up", color="grey").classes("text-base")
                         ui.slider(min=0, max=1, step=0.05, value=1.0).on(
                             "update:model-value",
@@ -1969,7 +2108,7 @@ def main_page(client: Client):
                         ).props("dense color=primary").classes("w-28")
 
                 # 3. Search, Filter, Sort & Quick Actions Bar
-                with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-4 gap-3"):
+                with ui.card().classes("w-full bg-[#0E1015] border border-[#262B38] shadow-lg shadow-black/60 p-4 gap-3"):
                     with ui.element("div").classes("w-full flex flex-col sm:flex-row items-stretch sm:items-center gap-2"):
                         player_search_input = (
                             ui.input(placeholder="Cerca brano, artista o album...")
@@ -1988,8 +2127,8 @@ def main_page(client: Client):
                                     value="all",
                                     on_change=lambda e: _on_player_fav_filter(e.value == "fav"),
                                 )
-                                .props("dense no-caps unelevated toggle-color=primary color=grey-9")
-                                .classes("flex-1 sm:flex-initial")
+                                .props("dense no-caps unelevated toggle-color=primary")
+                                .classes("ytf-segmented flex-1 sm:flex-initial")
                             )
                             player_sort_select = (
                                 ui.select(
@@ -2010,8 +2149,8 @@ def main_page(client: Client):
                                     icon="arrow_downward" if p_pref["sort_desc"] else "arrow_upward",
                                     on_click=lambda: _toggle_player_sort_dir(),
                                 )
-                                .props("outline dense color=grey-4")
-                                .classes("min-h-[38px]")
+                                .props("unelevated dense")
+                                .classes("ytf-btn-action min-h-[38px] px-2.5")
                                 .tooltip("Inverti ordine")
                             )
 
@@ -2020,10 +2159,10 @@ def main_page(client: Client):
                         with ui.row().classes("items-center gap-2"):
                             ui.button("Riproduci tutto", icon="play_arrow", on_click=lambda: _play_all(shuffled=False)).props(
                                 "unelevated dense no-caps size=sm color=primary"
-                            ).classes("px-3 min-h-[34px]")
+                            ).classes("ytf-btn-primary px-3 min-h-[34px]")
                             ui.button("Casuale", icon="shuffle", on_click=lambda: _play_all(shuffled=True)).props(
-                                "outline dense no-caps size=sm color=grey-4"
-                            ).classes("px-3 min-h-[34px]")
+                                "unelevated dense no-caps size=sm"
+                            ).classes("ytf-btn-action px-3 min-h-[34px]")
 
                 # 4. Paginated Track List
                 player_tracks_container = ui.column().classes("w-full gap-1.5")
@@ -2044,10 +2183,10 @@ def main_page(client: Client):
                                 label,
                                 icon="folder" if is_active else "history",
                                 on_click=lambda p=norm: asyncio.create_task(_set_player_folder(p)),
-                            ).props(
-                                f"{'unelevated' if is_active else 'outline'} dense no-caps size=sm color={'primary' if is_active else 'grey-5'}"
+                            ).props("unelevated dense no-caps size=sm").classes(
+                                f"text-xs px-2.5 {'ytf-btn-primary' if is_active else 'ytf-chip'}"
                             )
-                            btn.tooltip(norm).classes("text-xs")
+                            btn.tooltip(norm)
 
                 def _update_now_playing_ui() -> None:
                     cur: AudioTrack | None = player_runtime["current"]
@@ -2098,7 +2237,7 @@ def main_page(client: Client):
                             for idx, tr in enumerate(queue):
                                 is_cur = idx == qpos
                                 with ui.row().classes(
-                                    f"w-full items-center justify-between gap-2 px-2.5 py-2 rounded {'bg-[#1E232D] border border-primary/40' if is_cur else 'hover:bg-[#181B22]'}"
+                                    f"w-full items-center justify-between gap-2 px-2.5 py-2 rounded {'bg-[#1A1F2E] border border-primary/50' if is_cur else 'hover:bg-[#151924]'}"
                                 ):
                                     with (
                                         ui.column()
@@ -2301,12 +2440,12 @@ def main_page(client: Client):
                     player_tracks_container.clear()
                     with player_tracks_container:
                         if not player_runtime["loaded_once"] and not player_runtime["scanning"]:
-                            with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-6 items-center text-center"):
+                            with ui.card().classes("w-full bg-[#0E1015] border border-[#262B38] shadow-lg shadow-black/60 p-6 items-center text-center"):
                                 ui.label("Caricamento libreria...").classes("text-sm text-gray-400")
                             return
 
                         if not visible:
-                            with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-8 items-center text-center gap-2"):
+                            with ui.card().classes("w-full bg-[#0E1015] border border-[#262B38] shadow-lg shadow-black/60 p-8 items-center text-center gap-2"):
                                 ui.icon("music_off", color="grey").classes("text-4xl")
                                 ui.label(
                                     "Nessun brano trovato con i filtri attuali."
@@ -2319,7 +2458,7 @@ def main_page(client: Client):
                             is_playing = track.track_id == cur_id
                             is_fav = track.track_id in favorites_set
                             with ui.card().classes(
-                                f"w-full p-2.5 border transition-colors {'bg-[#1F2430] border-primary/60' if is_playing else 'bg-[#181B22] border-gray-800 hover:bg-[#1E232D]'}"
+                                f"w-full p-2.5 border transition-colors {'bg-[#1A1F2E] border-primary/70' if is_playing else 'bg-[#0E1015] border-[#262B38] hover:bg-[#151924]'}"
                             ):
                                 with ui.row().classes("w-full items-center justify-between gap-2.5 no-wrap"):
                                     with (
@@ -2330,12 +2469,12 @@ def main_page(client: Client):
                                         if track.has_artwork:
                                             ui.html(
                                                 f'<img src="/api/player/artwork/{track.track_id}" loading="lazy" '
-                                                'class="w-11 h-11 rounded-md object-cover bg-[#0F1117] shrink-0" />',
+                                                'class="w-11 h-11 rounded-md object-cover bg-[#07080B] shrink-0" />',
                                                 sanitize=False,
                                             )
                                         else:
                                             with ui.element("div").classes(
-                                                "w-11 h-11 rounded-md bg-[#0F1117] border border-gray-800 flex items-center justify-center shrink-0"
+                                                "w-11 h-11 rounded-md bg-[#07080B] border border-[#232734] flex items-center justify-center shrink-0"
                                             ):
                                                 ui.icon(
                                                     "equalizer" if is_playing else "music_note",
@@ -2372,7 +2511,7 @@ def main_page(client: Client):
                                         player_runtime.update({"page_limit": limit + 60}),
                                         _render_tracks_list(),
                                     ),
-                                ).props("outline no-caps color=primary").classes("min-h-[40px]")
+                                ).props("unelevated no-caps").classes("ytf-btn-action min-h-[40px] px-4")
 
                 async def _scan_player_library(*, force: bool = False) -> None:
                     if player_runtime["scanning"]:
@@ -2473,7 +2612,7 @@ def main_page(client: Client):
                 tab_callbacks["on_player_enter"] = _on_player_enter
 
     # Mobile Bottom Navigation Bar
-    with ui.footer(fixed=True).classes("sm:hidden bg-[#14171F] border-t border-gray-800 p-0 pb-[env(safe-area-inset-bottom)]"):
+    with ui.footer(fixed=True).classes("ytf-mobile-only bg-[#08090C] border-t border-[#232734] p-0 pb-[env(safe-area-inset-bottom)]"):
         with (
             ui.tabs(on_change=lambda e: _on_tab_changed(e.value))
             .props("align=justify dense active-color=primary indicator-color=primary no-caps")
@@ -2513,7 +2652,7 @@ def main_page(client: Client):
             playlist_entries_exp.set_visibility(True)
             with playlist_entries_col:
                 for entry in entries:
-                    with ui.row().classes("w-full items-center justify-between gap-2 px-2 py-1 rounded hover:bg-[#181B22]"):
+                    with ui.row().classes("w-full items-center justify-between gap-2 px-2 py-1 rounded hover:bg-[#151924]"):
                         ui.label(f"{entry['index']:02d}. {entry['title']}").classes("text-xs text-gray-200 truncate flex-1")
                         ui.label(entry.get("duration_str") or "--").classes("text-xs text-gray-500 shrink-0")
         else:
@@ -2608,7 +2747,7 @@ def main_page(client: Client):
             return
 
         settings_obj = _current_settings_obj()
-        delivery_mode = settings_obj.delivery_mode
+        delivery_mode = "local" if is_local_admin else settings_obj.delivery_mode
         _persist_state(add_recent=(delivery_mode in ("local", "both")))
 
         dl_temp_dir: str | None = None
