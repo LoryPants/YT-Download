@@ -157,12 +157,14 @@ class FolderPickerDialog:
         self.recent_dirs = recent_dirs
         self.current_path = self._resolve_start_path(initial_path)
 
-        with ui.dialog() as self.dialog, ui.card().classes("w-full max-w-2xl bg-[#181B22] border border-gray-700 p-5 gap-3"):
-            with ui.row().classes("w-full items-center justify-between"):
-                with ui.row().classes("items-center gap-2"):
-                    ui.icon("folder_open", color="primary").classes("text-2xl")
-                    ui.label("Seleziona cartella di destinazione").classes("text-lg font-semibold text-white")
-                ui.button(icon="close", on_click=self.dialog.close).props("flat round dense color=grey")
+        with ui.dialog() as self.dialog, ui.card().classes(
+            "w-[95vw] sm:w-full max-w-2xl max-h-[90vh] bg-[#181B22] border border-gray-700 p-3.5 sm:p-5 gap-2.5"
+        ):
+            with ui.row().classes("w-full items-center justify-between no-wrap"):
+                with ui.row().classes("items-center gap-2 min-w-0"):
+                    ui.icon("folder_open", color="primary").classes("text-xl sm:text-2xl shrink-0")
+                    ui.label("Cartella di destinazione").classes("text-base sm:text-lg font-semibold text-white truncate")
+                ui.button(icon="close", on_click=self.dialog.close).props("flat round size=md color=grey")
 
             # Drives & Quick Shortcuts
             with ui.row().classes("w-full flex-wrap items-center gap-1.5"):
@@ -211,30 +213,30 @@ class FolderPickerDialog:
             self.breadcrumbs_row = ui.row().classes("w-full flex-wrap items-center gap-1 text-xs bg-[#0F1117] px-3 py-1.5 rounded")
 
             # Scrollable folder list
-            self.list_container = ui.scroll_area().classes("w-full h-64 bg-[#0F1117] rounded border border-gray-800 p-2")
+            self.list_container = ui.scroll_area().classes("w-full h-52 sm:h-64 bg-[#0F1117] rounded border border-gray-800 p-2")
 
             # Inline create subfolder
             with ui.row().classes("w-full items-center gap-2 no-wrap"):
                 self.new_folder_input = (
-                    ui.input(placeholder="Nome nuova sottocartella...")
+                    ui.input(placeholder="Nuova sottocartella...")
                     .props("outlined dense dark")
                     .classes("flex-1 text-sm")
                 )
                 self.new_folder_input.on("keydown.enter", self._handle_create_folder)
                 ui.button(
-                    "Crea cartella",
+                    "Crea",
                     icon="create_new_folder",
                     on_click=self._handle_create_folder,
-                ).props("outline dense color=amber")
+                ).props("outline dense color=amber").classes("min-h-[40px] px-3 shrink-0")
 
             # Footer actions
-            with ui.row().classes("w-full justify-end gap-2 pt-2 border-t border-gray-800"):
-                ui.button("Annulla", on_click=self.dialog.close).props("flat color=grey-4")
+            with ui.row().classes("w-full justify-end gap-2 pt-2 border-t border-gray-800 flex-wrap"):
+                ui.button("Annulla", on_click=self.dialog.close).props("flat color=grey-4").classes("min-h-[42px]")
                 ui.button(
-                    "Seleziona questa cartella",
+                    "Seleziona cartella",
                     icon="check",
                     on_click=self._confirm_selection,
-                ).props("unelevated color=primary")
+                ).props("unelevated color=primary").classes("min-h-[42px] flex-1 sm:flex-initial")
 
         self._render_view()
 
@@ -321,7 +323,7 @@ class FolderPickerDialog:
                         with (
                             ui.row()
                             .classes(
-                                "w-full items-center gap-2 px-2.5 py-1.5 rounded cursor-pointer hover:bg-[#1E232D] transition-colors"
+                                "w-full items-center gap-2 px-3 py-2.5 min-h-[44px] rounded cursor-pointer hover:bg-[#1E232D] transition-colors"
                             )
                             .on("click", lambda _, p=full: self._navigate(p))
                         ):

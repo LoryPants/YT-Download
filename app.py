@@ -392,7 +392,18 @@ def main_page() -> None:
         info="#3742FA",
     )
     ui.dark_mode(True)
-    ui.query("body").classes("bg-[#0F1117] text-gray-100")
+    ui.add_head_html(
+        """
+        <meta name="theme-color" content="#0F1117">
+        <meta name="apple-mobile-web-app-capable" content="yes">
+        <meta name="mobile-web-app-capable" content="yes">
+        <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+        <style>
+            html, body { overflow-x: hidden; -webkit-tap-highlight-color: transparent; }
+        </style>
+        """
+    )
+    ui.query("body").classes("bg-[#0F1117] text-gray-100 overflow-x-hidden")
 
     current_settings = load_settings()
     state: dict[str, Any] = current_settings.to_dict()
@@ -589,12 +600,12 @@ def main_page() -> None:
                                 ui.button(
                                     icon="download",
                                     on_click=lambda t=tok, f=fname: ui.download(f"/api/file/{t}", filename=f),
-                                ).props("flat round dense color=primary").tooltip("Scarica sul dispositivo")
+                                ).props("flat round size=md color=primary").tooltip("Scarica sul dispositivo")
                             if item.get("delivery_mode", "local") != "client":
                                 ui.button(
                                     icon="folder_open",
                                     on_click=lambda p=item["download_dir"]: _notify_open_folder(p),
-                                ).props("flat round dense color=grey-4").tooltip("Apri cartella")
+                                ).props("flat round size=md color=grey-4").tooltip("Apri cartella")
 
     def _notify_open_folder(path: str) -> None:
         ok, msg = _open_folder_in_explorer(path)
@@ -620,85 +631,127 @@ def main_page() -> None:
     # -----------------------------------------------------------------------
     # Header
     # -----------------------------------------------------------------------
-    with ui.header().classes("bg-[#14171F] border-b border-gray-800 px-4 py-2.5"):
-        with ui.row().classes("w-full max-w-5xl mx-auto items-center justify-between gap-2"):
-            with ui.row().classes("items-center gap-2.5"):
-                ui.icon("music_note", color="primary").classes("text-3xl")
-                with ui.column().classes("gap-0"):
-                    ui.label("ytFetch").classes("text-lg font-bold tracking-tight text-white leading-tight")
-                    ui.label("YouTube Audio Downloader").classes("text-[11px] text-gray-400 leading-tight")
+    with ui.header().classes("bg-[#14171F] border-b border-gray-800 px-3 sm:px-4 py-2 sm:py-2.5"):
+        with ui.row().classes("w-full max-w-5xl mx-auto items-center justify-between gap-2 no-wrap"):
+            with ui.row().classes("items-center gap-2 min-w-0"):
+                ui.icon("music_note", color="primary").classes("text-2xl sm:text-3xl shrink-0")
+                with ui.column().classes("gap-0 min-w-0"):
+                    ui.label("ytFetch").classes("text-base sm:text-lg font-bold tracking-tight text-white leading-tight")
+                    ui.label("YouTube Audio Downloader").classes("hidden sm:block text-[11px] text-gray-400 leading-tight")
 
-            with ui.row().classes("items-center gap-2"):
+            with ui.row().classes("items-center gap-1.5 sm:gap-2 shrink-0"):
                 ui_refs["header_folder_btn"] = ui.button(
                     os.path.basename(os.path.normpath(state["download_dir"])) or state["download_dir"],
                     icon="folder",
                     on_click=_open_folder_picker,
-                ).props("outline dense no-caps size=sm color=grey-4").classes("max-w-[200px] truncate")
+                ).props("outline dense no-caps size=sm color=grey-4").classes("max-w-[130px] sm:max-w-[220px] truncate")
 
-                ui.button(icon="wifi", on_click=lan_dialog.open).props("flat round dense color=grey-4").tooltip(
+                ui.button(icon="wifi", on_click=lan_dialog.open).props("flat round size=md color=grey-4").tooltip(
                     f"Accesso rete: http://{lan_ip}:5000"
                 )
 
     # -----------------------------------------------------------------------
-    # Main Content Container + Tabs
+    # Main Content Container + Responsive Tabs (Top Desktop / Bottom Mobile)
     # -----------------------------------------------------------------------
-    with ui.column().classes("w-full max-w-5xl mx-auto px-4 py-5 gap-4"):
-        with ui.tabs().classes("w-full bg-[#181B22] rounded-lg border border-gray-800") as tabs:
-            tab_download = ui.tab("Download", icon="download")
-            tab_settings = ui.tab("Impostazioni Avanzate", icon="tune")
-            tab_history = ui.tab("Cronologia", icon="history")
+    nav_state = {"tab": "download"}
 
-        with ui.tab_panels(tabs, value=tab_download).classes("w-full bg-transparent p-0"):
+    with ui.column().classes("w-full max-w-5xl mx-auto px-3 sm:px-4 pt-4 pb-24 sm:pb-6 gap-4"):
+        with (
+            ui.tabs()
+            .props("align=justify indicator-color=primary active-color=primary")
+            .classes("hidden sm:flex w-full bg-[#181B22] rounded-lg border border-gray-800") as desktop_tabs
+        ):
+            ui.tab("download", label="Download", icon="download")
+            ui.tab("settings", label="Impostazioni Avanzate", icon="tune")
+            ui.tab("history", label="Cronologia", icon="history")
+        desktop_tabs.bind_value(nav_state, "tab")
+
+        with ui.tab_panels(value="download").classes("w-full bg-transparent p-0") as panels:
+            panels.bind_value(nav_state, "tab")
             # ===============================================================
             # TAB 1: DOWNLOAD
             # ===============================================================
-            with ui.tab_panel(tab_download).classes("p-0 gap-4 flex flex-col"):
+            with ui.tab_panel("download").classes("p-0 gap-3 sm:gap-4 flex flex-col"):
                 # 1. URL Input Card
-                with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-5 gap-3"):
+                with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-4 sm:p-5 gap-3"):
                     ui.label("Link YouTube o YouTube Music").classes("text-sm font-semibold text-gray-200")
-                    with ui.row().classes("w-full items-center gap-2 no-wrap flex-col sm:flex-row"):
+                    with ui.element("div").classes("w-full flex flex-col sm:flex-row items-stretch sm:items-center gap-2"):
                         url_input = (
                             ui.input(placeholder="Incolla qui l'URL del brano, playlist o mix...")
                             .props("outlined dark clearable")
                             .classes("w-full sm:flex-1")
                         )
-                        with ui.row().classes("w-full sm:w-auto gap-2 shrink-0"):
-                            preview_btn = ui.button("Anteprima", icon="search").props("outline color=grey-4").classes("flex-1 sm:flex-initial")
-                            download_btn = ui.button("Scarica Audio", icon="download").props("unelevated color=primary").classes("flex-1 sm:flex-initial font-semibold")
+
+                        async def _paste_from_clipboard() -> None:
+                            try:
+                                text = await ui.clipboard.read()
+                            except Exception:
+                                text = ""
+                            cleaned = (text or "").strip()
+                            if cleaned:
+                                url_input.value = cleaned
+                                ui.notify("Link incollato dagli appunti.", type="info")
+                            else:
+                                ui.notify("Tieni premuto nel campo URL e seleziona 'Incolla'.", type="warning")
+
+                        with ui.element("div").classes("w-full sm:w-auto flex flex-row items-center gap-2 shrink-0"):
+                            ui.button(
+                                icon="content_paste",
+                                on_click=_paste_from_clipboard,
+                            ).props("outline color=grey-4").classes("min-h-[44px] px-3").tooltip("Incolla dagli appunti")
+                            preview_btn = (
+                                ui.button("Anteprima", icon="search")
+                                .props("outline color=grey-4")
+                                .classes("flex-1 sm:flex-initial min-h-[44px]")
+                            )
+                            download_btn = (
+                                ui.button("Scarica Audio", icon="download")
+                                .props("unelevated color=primary")
+                                .classes("flex-1 sm:flex-initial min-h-[44px] font-semibold")
+                            )
 
                     # Quick controls bar
-                    with ui.row().classes("w-full items-center justify-between gap-3 pt-2 border-t border-gray-800 flex-wrap"):
-                        with ui.row().classes("items-center gap-3 flex-wrap"):
-                            def _on_quick_mode_change(e: Any) -> None:
-                                is_pl = e.value == "playlist"
-                                if bool(state.get("download_playlist")) != is_pl:
-                                    state["download_playlist"] = is_pl
-                                    _persist_state()
+                    with ui.element("div").classes(
+                        "w-full flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 pt-2 border-t border-gray-800"
+                    ):
+                        def _on_quick_mode_change(e: Any) -> None:
+                            is_pl = e.value == "playlist"
+                            if bool(state.get("download_playlist")) != is_pl:
+                                state["download_playlist"] = is_pl
+                                _persist_state()
 
-                            ui_refs["quick_mode_toggle"] = ui.toggle(
-                                {"single": "Brano singolo", "playlist": "Playlist / Mix"},
+                        ui_refs["quick_mode_toggle"] = (
+                            ui.toggle(
+                                {"single": "Singolo", "playlist": "Playlist / Mix"},
                                 value="playlist" if state["download_playlist"] else "single",
                                 on_change=_on_quick_mode_change,
-                            ).props("dense no-caps unelevated toggle-color=primary color=grey-9")
+                            )
+                            .props("spread dense no-caps unelevated toggle-color=primary color=grey-9")
+                            .classes("w-full sm:w-auto")
+                        )
 
-                            ui.switch("Metadati").bind_value(state, "embed_metadata").on(
-                                "update:model-value", lambda _: _persist_state()
-                            ).props("dense color=primary")
+                        with ui.row().classes("w-full sm:w-auto items-center justify-between sm:justify-end gap-3 flex-wrap"):
+                            with ui.row().classes("items-center gap-3"):
+                                ui.switch("Metadati").bind_value(state, "embed_metadata").on(
+                                    "update:model-value", lambda _: _persist_state()
+                                ).props("dense color=primary")
 
-                            ui.switch("Copertina").bind_value(state, "embed_thumbnail").on(
-                                "update:model-value", lambda _: _persist_state()
-                            ).props("dense color=primary")
+                                ui.switch("Copertina").bind_value(state, "embed_thumbnail").on(
+                                    "update:model-value", lambda _: _persist_state()
+                                ).props("dense color=primary")
 
-                        with ui.row().classes("items-center gap-2"):
-                            ui_refs["summary_badge"] = ui.badge("MP3 · 192 kbps", color="secondary").classes("text-xs px-2.5 py-1")
-                            ui.button(
-                                "Altre impostazioni",
-                                icon="tune",
-                                on_click=lambda: tabs.set_value(tab_settings),
-                            ).props("flat dense no-caps size=sm color=primary")
+                            with ui.row().classes("items-center gap-2"):
+                                ui_refs["summary_badge"] = ui.badge("MP3 · 192 kbps", color="secondary").classes("text-xs px-2.5 py-1")
+                                ui.button(
+                                    "Impostazioni",
+                                    icon="tune",
+                                    on_click=lambda: nav_state.update({"tab": "settings"}),
+                                ).props("flat dense no-caps size=sm color=primary")
 
                     # Runtime delivery mode selector
-                    with ui.row().classes("w-full items-center justify-between gap-2 pt-2 border-t border-gray-800 flex-wrap"):
+                    with ui.element("div").classes(
+                        "w-full flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pt-2 border-t border-gray-800"
+                    ):
                         with ui.row().classes("items-center gap-2"):
                             ui.icon("devices", color="primary").classes("text-lg")
                             ui.label("Destinazione file:").classes("text-xs font-medium text-gray-300")
@@ -709,15 +762,19 @@ def main_page() -> None:
                                 state["delivery_mode"] = new_mode
                                 _persist_state()
 
-                        ui_refs["delivery_toggle"] = ui.toggle(
-                            {
-                                "local": "Sul PC",
-                                "client": "Su questo dispositivo",
-                                "both": "Entrambi",
-                            },
-                            value=state.get("delivery_mode", "local"),
-                            on_change=_on_delivery_mode_change,
-                        ).props("dense no-caps unelevated toggle-color=primary color=grey-9")
+                        ui_refs["delivery_toggle"] = (
+                            ui.toggle(
+                                {
+                                    "local": "Su PC",
+                                    "client": "Questo device",
+                                    "both": "Entrambi",
+                                },
+                                value=state.get("delivery_mode", "local"),
+                                on_change=_on_delivery_mode_change,
+                            )
+                            .props("spread dense no-caps unelevated toggle-color=primary color=grey-9")
+                            .classes("w-full sm:w-auto")
+                        )
 
                 # 2. Destination Folder Card (visible for local / both)
                 folder_card = ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-4 gap-3")
@@ -733,33 +790,42 @@ def main_page() -> None:
                                     "Finestra Windows",
                                     icon="desktop_windows",
                                     on_click=_open_native_folder_picker,
-                                ).props("outline dense size=sm color=amber").tooltip("Apri selettore cartelle nativo di Windows")
+                                ).props("outline dense size=sm color=amber").classes("hidden sm:inline-flex").tooltip(
+                                    "Apri selettore cartelle nativo di Windows"
+                                )
                             ui.button("Sfoglia...", icon="drive_folder_upload", on_click=_open_folder_picker).props(
                                 "unelevated dense size=sm color=secondary"
-                            )
+                            ).classes("min-h-[36px] px-3")
 
-                    with ui.row().classes("w-full items-center gap-2 no-wrap"):
+                    with ui.element("div").classes("w-full flex flex-col sm:flex-row items-stretch sm:items-center gap-2"):
                         folder_input = (
                             ui.input(value=state["download_dir"], placeholder="Percorso cartella di download...")
                             .props("outlined dense dark")
-                            .classes("flex-1 text-sm")
+                            .classes("w-full sm:flex-1 text-sm")
                         )
                         ui_refs["folder_input"] = folder_input
                         folder_input.on("keydown.enter", lambda: _apply_folder(folder_input.value))
                         folder_input.on("blur", lambda: _apply_folder(folder_input.value) if folder_input.value != state["download_dir"] else None)
 
-                        ui.button(
-                            icon="content_copy",
-                            on_click=lambda: (
-                                ui.clipboard.write(state["download_dir"]),
-                                ui.notify("Percorso copiato negli appunti", type="info"),
-                            ),
-                        ).props("outline dense color=grey-4").tooltip("Copia percorso")
+                        with ui.row().classes("w-full sm:w-auto items-center justify-end gap-2"):
+                            ui.button(
+                                "Copia",
+                                icon="content_copy",
+                                on_click=lambda: (
+                                    ui.clipboard.write(state["download_dir"]),
+                                    ui.notify("Percorso copiato negli appunti", type="info"),
+                                ),
+                            ).props("outline dense no-caps color=grey-4").classes("flex-1 sm:flex-initial min-h-[40px] px-3").tooltip(
+                                "Copia percorso"
+                            )
 
-                        ui.button(
-                            icon="open_in_new",
-                            on_click=lambda: _notify_open_folder(state["download_dir"]),
-                        ).props("outline dense color=grey-4").tooltip("Apri in Esplora File")
+                            ui.button(
+                                "Apri",
+                                icon="open_in_new",
+                                on_click=lambda: _notify_open_folder(state["download_dir"]),
+                            ).props("outline dense no-caps color=grey-4").classes("flex-1 sm:flex-initial min-h-[40px] px-3").tooltip(
+                                "Apri in Esplora File"
+                            )
 
                     ui_refs["recent_dirs_row"] = ui.row().classes("w-full flex-wrap items-center gap-1.5")
 
@@ -767,9 +833,9 @@ def main_page() -> None:
                 ui_refs["client_only_card"] = client_only_card
                 client_only_card.set_visibility(False)
                 with client_only_card:
-                    with ui.row().classes("w-full items-center gap-3"):
+                    with ui.row().classes("w-full items-center gap-3 no-wrap"):
                         ui.icon("cloud_download", color="primary").classes("text-2xl shrink-0")
-                        with ui.column().classes("gap-0.5"):
+                        with ui.column().classes("gap-0.5 min-w-0"):
                             ui.label("Invio diretto al dispositivo attivo").classes("text-sm font-semibold text-white")
                             ui.label(
                                 "Il brano (o l'archivio ZIP per le playlist) verrà scaricato direttamente dal browser senza salvarlo nella cartella Musica del PC."
@@ -779,22 +845,22 @@ def main_page() -> None:
                 preview_card = ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-4 gap-3")
                 preview_card.set_visibility(False)
                 with preview_card:
-                    with ui.row().classes("w-full items-start gap-4 flex-col sm:flex-row"):
-                        preview_thumb = ui.image().classes("w-full sm:w-44 h-28 object-cover rounded-lg bg-[#0F1117]")
-                        with ui.column().classes("flex-1 gap-1.5 min-w-0"):
-                            preview_title = ui.label("").classes("text-base font-semibold text-white leading-snug")
+                    with ui.element("div").classes("w-full flex flex-col sm:flex-row items-start gap-3 sm:gap-4"):
+                        preview_thumb = ui.image().classes("w-full sm:w-44 h-44 sm:h-28 object-cover rounded-lg bg-[#0F1117]")
+                        with ui.column().classes("w-full sm:flex-1 gap-1.5 min-w-0"):
+                            preview_title = ui.label("").classes("text-base font-semibold text-white leading-snug break-words")
                             preview_meta = ui.label("").classes("text-xs text-gray-400")
                             with ui.row().classes("items-center gap-2 flex-wrap"):
                                 preview_type_badge = ui.badge("", color="primary").classes("text-xs")
                                 preview_count_badge = ui.badge("", color="secondary").classes("text-xs")
 
-                    playlist_hint_banner = ui.row().classes(
-                        "w-full items-center justify-between gap-2 bg-amber-950/40 border border-amber-700/60 rounded px-3 py-2"
+                    playlist_hint_banner = ui.element("div").classes(
+                        "w-full flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 bg-amber-950/40 border border-amber-700/60 rounded px-3 py-2"
                     )
                     playlist_hint_banner.set_visibility(False)
                     with playlist_hint_banner:
                         with ui.row().classes("items-center gap-2"):
-                            ui.icon("playlist_play", color="warning").classes("text-xl")
+                            ui.icon("playlist_play", color="warning").classes("text-xl shrink-0")
                             ui.label(
                                 "Questo link contiene una Playlist/Mix, ma al momento sei in modalità 'Brano singolo'."
                             ).classes("text-xs text-amber-200")
@@ -806,7 +872,7 @@ def main_page() -> None:
 
                         ui.button("Passa a Playlist", on_click=_switch_to_playlist_and_preview).props(
                             "unelevated dense size=sm color=warning text-color=black"
-                        )
+                        ).classes("w-full sm:w-auto min-h-[36px]")
 
                     playlist_entries_exp = ui.expansion("Brani rilevati nella playlist", icon="queue_music").classes(
                         "w-full bg-[#0F1117] rounded border border-gray-800 text-sm"
@@ -823,47 +889,55 @@ def main_page() -> None:
                         with ui.column().classes("gap-0.5 min-w-0 flex-1"):
                             progress_status_lbl = ui.label("In attesa...").classes("text-xs uppercase tracking-wider text-primary font-semibold")
                             progress_title_lbl = ui.label("").classes("text-sm font-medium text-white truncate w-full")
-                        cancel_btn = ui.button("Annulla", icon="stop").props("outline dense color=negative")
+                        cancel_btn = ui.button("Annulla", icon="stop").props("outline dense color=negative").classes("min-h-[36px] px-3")
 
                     progress_bar = ui.linear_progress(value=0.0, size="10px", show_value=False, color="primary").props("rounded")
-                    with ui.row().classes("w-full items-center justify-between text-xs text-gray-400"):
+                    with ui.row().classes("w-full items-center justify-between gap-2 text-xs text-gray-400 flex-wrap"):
                         progress_track_lbl = ui.label("")
                         progress_stats_lbl = ui.label("")
 
                 result_banner = ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-4 gap-2")
                 result_banner.set_visibility(False)
                 with result_banner:
-                    with ui.row().classes("w-full items-center justify-between gap-3 flex-wrap"):
+                    with ui.element("div").classes("w-full flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3"):
                         with ui.row().classes("items-center gap-2.5 min-w-0 flex-1"):
-                            result_icon = ui.icon("check_circle", color="positive").classes("text-2xl")
+                            result_icon = ui.icon("check_circle", color="positive").classes("text-2xl shrink-0")
                             with ui.column().classes("gap-0.5 min-w-0 flex-1"):
-                                result_heading = ui.label("").classes("text-sm font-semibold text-white")
+                                result_heading = ui.label("").classes("text-sm font-semibold text-white break-words")
                                 result_detail = ui.label("").classes("text-xs text-gray-400 break-all")
-                        with ui.row().classes("items-center gap-2"):
-                            result_download_btn = ui.button(
-                                "Scarica sul dispositivo",
-                                icon="download",
-                                on_click=lambda: (
-                                    ui.download(
-                                        f"/api/file/{runtime_state['last_download_token']}",
-                                        filename=runtime_state.get("last_download_filename"),
-                                    )
-                                    if runtime_state.get("last_download_token")
-                                    else None
-                                ),
-                            ).props("unelevated dense color=primary")
+                        with ui.element("div").classes("w-full sm:w-auto flex flex-col sm:flex-row items-stretch sm:items-center gap-2"):
+                            result_download_btn = (
+                                ui.button(
+                                    "Scarica sul dispositivo",
+                                    icon="download",
+                                    on_click=lambda: (
+                                        ui.download(
+                                            f"/api/file/{runtime_state['last_download_token']}",
+                                            filename=runtime_state.get("last_download_filename"),
+                                        )
+                                        if runtime_state.get("last_download_token")
+                                        else None
+                                    ),
+                                )
+                                .props("unelevated dense color=primary")
+                                .classes("w-full sm:w-auto min-h-[42px] px-4")
+                            )
                             result_download_btn.set_visibility(False)
-                            result_open_btn = ui.button(
-                                "Apri cartella",
-                                icon="folder_open",
-                                on_click=lambda: _notify_open_folder(runtime_state.get("last_saved_dir") or state["download_dir"]),
-                            ).props("unelevated dense color=positive text-color=black")
+                            result_open_btn = (
+                                ui.button(
+                                    "Apri cartella",
+                                    icon="folder_open",
+                                    on_click=lambda: _notify_open_folder(runtime_state.get("last_saved_dir") or state["download_dir"]),
+                                )
+                                .props("unelevated dense color=positive text-color=black")
+                                .classes("w-full sm:w-auto min-h-[42px] px-4")
+                            )
 
             # ===============================================================
             # TAB 2: IMPOSTAZIONI AVANZATE
             # ===============================================================
-            with ui.tab_panel(tab_settings).classes("p-0 gap-4 flex flex-col"):
-                with ui.grid(columns=1).classes("w-full grid-cols-1 md:grid-cols-2 gap-4"):
+            with ui.tab_panel("settings").classes("p-0 gap-4 flex flex-col"):
+                with ui.element("div").classes("w-full grid grid-cols-1 md:grid-cols-2 gap-3 sm:gap-4"):
                     # Card A: Audio & Formato
                     with ui.card().classes("w-full bg-[#181B22] border border-gray-800 p-5 gap-3"):
                         with ui.row().classes("items-center gap-2"):
@@ -1007,7 +1081,7 @@ def main_page() -> None:
                             "update:model-value", lambda _: _persist_state()
                         ).props("outlined dense dark").classes("w-full")
 
-                        with ui.row().classes("w-full gap-2"):
+                        with ui.element("div").classes("w-full flex flex-col sm:flex-row gap-2"):
                             ui.number(
                                 label="Chunk anti-throttling (MB)",
                                 min=0,
@@ -1015,7 +1089,7 @@ def main_page() -> None:
                                 step=1,
                             ).bind_value(state, "http_chunk_size_mb").on(
                                 "update:model-value", lambda _: _persist_state()
-                            ).props("outlined dense dark").classes("flex-1")
+                            ).props("outlined dense dark").classes("w-full sm:flex-1")
 
                             ui.number(
                                 label="Tentativi (retries)",
@@ -1024,12 +1098,14 @@ def main_page() -> None:
                                 step=1,
                             ).bind_value(state, "retries").on(
                                 "update:model-value", lambda _: _persist_state()
-                            ).props("outlined dense dark").classes("flex-1")
+                            ).props("outlined dense dark").classes("w-full sm:flex-1")
 
                 # Reset / Auto-save footer
-                with ui.row().classes("w-full items-center justify-between bg-[#181B22] border border-gray-800 rounded-lg px-4 py-3"):
+                with ui.element("div").classes(
+                    "w-full flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 bg-[#181B22] border border-gray-800 rounded-lg px-4 py-3"
+                ):
                     with ui.row().classes("items-center gap-2"):
-                        ui.icon("cloud_done", color="positive").classes("text-lg")
+                        ui.icon("cloud_done", color="positive").classes("text-lg shrink-0")
                         ui.label("Le modifiche vengono salvate automaticamente in config.json").classes("text-xs text-gray-400")
 
                     def _handle_reset() -> None:
@@ -1043,13 +1119,13 @@ def main_page() -> None:
 
                     ui.button("Ripristina predefiniti", icon="restart_alt", on_click=_handle_reset).props(
                         "outline dense color=warning"
-                    )
+                    ).classes("w-full sm:w-auto min-h-[38px]")
 
             # ===============================================================
             # TAB 3: CRONOLOGIA
             # ===============================================================
-            with ui.tab_panel(tab_history).classes("p-0 gap-3 flex flex-col"):
-                with ui.row().classes("w-full items-center justify-between"):
+            with ui.tab_panel("history").classes("p-0 gap-3 flex flex-col"):
+                with ui.row().classes("w-full items-center justify-between gap-2"):
                     ui.label("Cronologia download").classes("text-sm font-semibold text-gray-300")
 
                     def _clear_history() -> None:
@@ -1061,9 +1137,21 @@ def main_page() -> None:
 
                     ui.button("Svuota cronologia", icon="delete_sweep", on_click=_clear_history).props(
                         "outline dense size=sm color=grey-4"
-                    )
+                    ).classes("min-h-[36px]")
 
                 ui_refs["history_container"] = ui.column().classes("w-full gap-2")
+
+    # Mobile Bottom Navigation Bar
+    with ui.footer(fixed=True).classes("sm:hidden bg-[#14171F] border-t border-gray-800 p-0 pb-[env(safe-area-inset-bottom)]"):
+        with (
+            ui.tabs()
+            .props("align=justify dense active-color=primary indicator-color=primary no-caps")
+            .classes("w-full") as mobile_tabs
+        ):
+            ui.tab("download", label="Download", icon="download")
+            ui.tab("settings", label="Opzioni", icon="tune")
+            ui.tab("history", label="Cronologia", icon="history")
+        mobile_tabs.bind_value(nav_state, "tab")
 
     # -----------------------------------------------------------------------
     # Preview & Download Execution Logic
@@ -1359,6 +1447,7 @@ if __name__ in {"__main__", "__mp_main__"}:
         port=port,
         title="ytFetch - YouTube Audio Downloader",
         favicon="🎵",
+        viewport="width=device-width, initial-scale=1, viewport-fit=cover",
         dark=True,
         language="it",
         reload=False,
